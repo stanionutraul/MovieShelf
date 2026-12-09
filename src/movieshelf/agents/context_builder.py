@@ -25,6 +25,11 @@ class RecommendationContextBuilder:
         if text and text.strip():
             movie_request = self.analyzer.analyze(text)
 
+        if taste_context is not None:
+            taste_context = UserTasteContext.model_validate(
+                taste_context.model_dump()
+            )
+
         return RecommendationContext(
             original_request=text.strip() if text else None,
             movie_request=movie_request,

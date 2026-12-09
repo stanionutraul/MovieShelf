@@ -291,6 +291,8 @@ def main() -> None:
         )
         st.stop()
 
+    recommendation_agent.collect_diagnostics = True
+
     _render_profile_sidebar(catalog)
     _render_header()
 
@@ -411,6 +413,11 @@ def main() -> None:
         st.subheader("Your movie shortlist")
         st.markdown(result)
 
+        diagnostics = recommendation_agent.last_run_diagnostics
+
+        if diagnostics:
+            with st.expander("Recommendation diagnostics"):
+                st.json(diagnostics)
     st.markdown("---")
     st.caption(
         "Your Letterboxd export is processed locally and is not saved by "

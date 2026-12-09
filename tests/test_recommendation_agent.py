@@ -693,6 +693,83 @@ def test_letterboxd_only_candidates_do_not_expand_a_text_retrieval_pool():
     assert pool["letterboxd_only_candidate_count"] == 1
 
 
+
+def test_letterboxd_only_candidates_can_expand_an_incomplete_request_pool():
+    taste = UserTasteContext(
+        tag_rating_summary=[
+            {
+                "tag": "warm",
+                "average_rating": 4.8,
+                "rated_movie_count": 8,
+            },
+        ],
+    )
+    request_candidates = [
+        {
+            **_movie(movie_id),
+            "semantic_rank": rank,
+            "request_relevance_score": 1 / (60 + rank),
+        }
+        for rank, movie_id in enumerate([1, 2], start=1)
+    ]
+    taste_candidates = [
+        {
+            **_movie(22),
+            "taste_match_score": 4.6,
+            "taste_tag_matches": ["warm"],
+        },
+        {
+            **_movie(20),
+            "taste_match_score": 4.8,
+            "taste_tag_matches": ["warm"],
+        },
+        {
+            **_movie(21),
+            "taste_match_score": 4.7,
+            "taste_tag_matches": ["warm"],
+        },
+    ]
+
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+
+    selected = agent._select_balanced_candidates(
+        [],
+        RecommendationContext(
+            movie_request=MovieRequest(
+                intent_summary="A cozy and comforting movie.",
+                preferred_criteria=["cozy", "comforting"],
+            ),
+            taste_context=taste,
+        ),
+        seed_candidates=request_candidates,
+        taste_candidates=taste_candidates,
+    )
+
+    selected_ids = [candidate["movieId"] for candidate in selected]
+
+    
+
+    assert 1 in selected_ids
+    assert 2 in selected_ids
+    assert {20, 21, 22}.issubset(selected_ids)
+    assert all(
+        candidate["discovery_source"] == "letterboxd"
+        for candidate in selected
+        if candidate["movieId"] in {20, 21, 22}
+    )
+
+    letterboxd_order = [
+        candidate["movieId"]
+        for candidate in selected
+        if candidate.get("discovery_source") == "letterboxd"
+    ]
+
+    assert letterboxd_order == [20, 21, 22]
+
+
 def test_letterboxd_scores_do_not_boost_semantic_only_candidates():
     taste = UserTasteContext(
         tag_rating_summary=[
@@ -1400,6 +1477,9 @@ def test_final_prompt_stays_compact_and_preserves_request_and_taste():
             **_movie(movie_id),
             "plot_summary": "x" * 4000,
             "retrieval_score": movie_id / 10,
+            "request_relevance_score": movie_id / 1000,
+            "semantic_rank": movie_id - 9,
+            "personalized_rank_score": movie_id / 100,
         }
         for movie_id in range(10, 18)
     }
@@ -1429,6 +1509,13 @@ def test_final_prompt_stays_compact_and_preserves_request_and_taste():
     assert payload["validated_catalog_candidates"][0]["average_rating"] == 4.0
     assert payload["validated_catalog_candidates"][0]["rating_count"] == 100
     assert "weighted_rating" in payload["validated_catalog_candidates"][0]
+    assert payload["validated_catalog_candidates"][0][
+        "request_relevance_score"
+    ] == 0.017
+    assert payload["validated_catalog_candidates"][0]["semantic_rank"] == 8
+    assert payload["validated_catalog_candidates"][0][
+        "personalized_rank_score"
+    ] == 0.17
 
 
 def test_narrative_requests_stop_when_no_verified_synopsis_exists():

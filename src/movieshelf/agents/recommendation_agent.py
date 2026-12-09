@@ -982,6 +982,7 @@ information to verify a narrative requirement.
             if (
                 eligible_taste_movie_ids is not None
                 and movie_id not in eligible_taste_movie_ids
+                and candidate.get("discovery_source") != "letterboxd"
             ):
                 score = None
             if score is None and movie_id in taste_scores:
@@ -1164,33 +1165,22 @@ information to verify a narrative requirement.
                     matched_queries.append(query)
                 candidate.setdefault("tag_ranks", {})[query] = tag_rank
 
+         
+        
+        
+        request_candidate_count = sum(
+            1
+            for candidate in candidates_by_id.values()
+            if candidate.get("discovery_source") != "letterboxd"
+        )
+
         for record in taste_candidates or []:
+            if not isinstance(record, dict):
+                continue
+
             movie_id = self._get_movie_id(record)
-            request_candidate = candidates_by_id.get(movie_id)
-            request_genres = {
-                genre.casefold()
-                for genre in self._filter_genres(context, "genres_include")
-            }
-            candidate_genres = {
-                genre.strip().casefold()
-                for genre in str(
-                    request_candidate.get("genres", "")
-                    if request_candidate
-                    else ""
-                ).split("|")
-                if genre.strip()
-            }
-            has_request_evidence = bool(
-                request_candidate
-                and (
-                    request_candidate.get("matched_queries")
-                    or request_genres.intersection(candidate_genres)
-                )
-            )
             if (
                 movie_id is None
-                or movie_id not in candidates_by_id
-                or not has_request_evidence
                 or (
                     allowed_movie_ids is not None
                     and movie_id not in allowed_movie_ids
@@ -1204,12 +1194,49 @@ information to verify a narrative requirement.
                 or not self._matches_explicit_filters(record, context)
             ):
                 continue
-            candidates_by_id[movie_id].update({
+
+            request_candidate = candidates_by_id.get(movie_id)
+
+            if request_candidate is None:
+                if request_candidate_count >= self.INITIAL_CANDIDATE_LIMIT:
+                    continue
+
+                candidate = dict(record)
+                candidate["discovery_source"] = "letterboxd"
+                candidate.setdefault("matched_queries", [])
+                candidate.setdefault("tag_ranks", {})
+                candidates_by_id[movie_id] = candidate
+            else:
+                request_genres = {
+                    genre.casefold()
+                    for genre in self._filter_genres(
+                        context,
+                        "genres_include",
+                    )
+                }
+                candidate_genres = {
+                    genre.strip().casefold()
+                    for genre in str(
+                        request_candidate.get("genres", "")
+                    ).split("|")
+                    if genre.strip()
+                }
+                has_request_evidence = bool(
+                    request_candidate.get("matched_queries")
+                    or request_genres.intersection(candidate_genres)
+                )
+
+                if not has_request_evidence:
+                    continue
+
+                candidate = request_candidate
+                candidate["discovery_source"] = "request+letterboxd"
+
+            candidate.update({
                 key: record[key]
                 for key in ("taste_match_score", "taste_tag_matches")
                 if key in record
             })
-
         for candidate in candidates_by_id.values():
             semantic_rank = candidate.get("semantic_rank")
             semantic_score = (
@@ -1228,8 +1255,10 @@ information to verify a narrative requirement.
         request_candidates = list(candidates_by_id.values())
         if self.collect_diagnostics:
             request_ids = {
-                self._get_movie_id(candidate)
+                movie_id
                 for candidate in request_candidates
+                if candidate.get("discovery_source") != "letterboxd"
+                and (movie_id := self._get_movie_id(candidate)) is not None
             }
             taste_ids = {
                 self._get_movie_id(candidate)
@@ -1277,6 +1306,15 @@ information to verify a narrative requirement.
                 )
             )
         }
+        # eligible_taste_movie_ids.update(
+        # self._get_movie_id(candidate)
+        #     for candidate in request_candidates
+        #     if candidate.get("discovery_source") in {
+        #         "letterboxd",
+        #         "request+letterboxd",
+        #     }
+        #     and self._get_movie_id(candidate) is not None
+        # )
         selected = self._personalize_candidates(
             request_candidates,
             context.taste_context,
@@ -1965,52 +2003,51 @@ information to verify a narrative requirement.
 
         if self.synopsis_tool:
             final_instructions = (
-                "Choose only relevant candidates that satisfy the "
-                "mandatory criteria as far as the supplied evidence allows. "
-                "Treat non_constraints as neither requirements nor "
-                "Use viewing_experience atmosphere and tone as explicit "
-                "soft relevance signals. Consider mental effort, emotional "
-                "intensity, and pacing only when specified. Keep these "
-                "dimensions separate and do not infer one from another. "
-                "preferences. "
-                "Candidates are ordered by combined request and "
-                "Letterboxd preference relevance; prefer earlier candidates when "
-                "their plot evidence supports the request. Separate the "
-                "user's personal circumstances from the movie qualities "
-                "they ask for; do not recommend a film about a hardship "
-                "merely because the user mentioned that hardship. "
-                "When a taste profile is supplied, use it as a soft "
-                "personalization signal; explicit request criteria and "
-                "filters take priority. Rated movie examples and reviews "
-                "are taste signals only, not plot evidence. Use "
-                "taste_genre_match only as a tie-breaker after request "
-                "relevance. Consider average_rating, rating_count, and "
-                "weighted_rating as a separate confidence and quality "
-                "signal; do not treat a high rating as proof of mood fit. "
-                "Keep request relevance and Letterboxd preference equally "
-                "important. "
-                "Use a candidate's plot_summary as the only source for plot "
-                "details; MovieLens tags are clues, not verified facts. "
-                "Use matching_search_terms only as weak retrieval signals; "
-                "they do not prove the movie's tone or plot. "
-                "When a verified plot_summary exists, write a concise "
-                "description in the user's language using one or two short "
-                "sentences and connect it to the request only when the "
-                "synopsis supports that connection. When no verified plot "
-                "exists, you may use well-established general knowledge "
-                "about a known film only to judge subjective tone or mood "
-                "fit; do not invent or state plot facts, and abstain when "
-                "uncertain. Select no more than four recommendations. Avoid "
-                "spoilers and long source passages. Return only movieId and "
-                "description fields. "
-                "Return no recommendations if none is sufficiently relevant."
-            )
+            "Choose only relevant candidates that satisfy the "
+            "mandatory criteria as far as the supplied evidence allows. "
+            "Treat non_constraints as neither requirements nor preferences. "
+            "Use viewing_experience atmosphere and tone as explicit "
+            "soft relevance signals. Consider mental effort, emotional "
+            "intensity, and pacing only when specified. Keep these "
+            "dimensions separate and do not infer one from another. "
+            "Candidates are ordered by combined request and Letterboxd "
+            "preference relevance; use this order as a retrieval signal, "
+            "not as proof of relevance. "
+            "Separate the user's personal circumstances from the movie "
+            "qualities they ask for; do not recommend a film about a "
+            "hardship merely because the user mentioned that hardship. "
+            "When a taste profile is supplied, use it to personalize "
+            "among candidates that are already relevant to the request. "
+            "Explicit request criteria and filters take priority. "
+            "Rated movie examples and reviews are taste signals only, "
+            "not plot evidence. Use taste_genre_match only as a tie-breaker "
+            "after request relevance. Consider average_rating, rating_count, "
+            "and weighted_rating as separate quality and confidence signals; "
+            "do not treat a high rating as proof of relevance. "
+            "Never let Letterboxd preferences compensate for a weak or "
+            "missing match to the current request. "
+            "Use a candidate's plot_summary as the only source for plot "
+            "details; MovieLens tags are clues, not verified facts. "
+            "Use matching_search_terms only as weak retrieval signals; "
+            "they do not prove the movie's tone or plot. "
+            "When a verified plot_summary exists, write a concise "
+            "description in the user's language using one or two short "
+            "sentences and connect it to the request only when the "
+            "synopsis supports that connection. When no verified plot "
+            "exists, you may use well-established general knowledge "
+            "about a known film only to judge subjective tone or mood "
+            "fit; do not invent or state plot facts, and abstain when "
+            "uncertain. Select no more than four recommendations. Avoid "
+            "spoilers and long source passages. Return only movieId and "
+            "description fields. "
+            "Return no recommendations if none is sufficiently relevant."
+        )
         else:
             final_instructions = (
                 "Choose only relevant candidates that satisfy the "
                 "mandatory criteria as far as the catalog evidence "
                 "allows. Treat MovieLens tags as user-contributed clues, "
-                "not verified plot facts. Do not invent titles, IDs, "
+                "not verified plot facts. Do finot invent titles, IDs, "
                 "years, genres, or narrative facts. Do not write reasons "
                 "or plot summaries; return only candidate movieId values. "
                 "Do not rank by rating alone. Return no recommendations "
@@ -2182,6 +2219,9 @@ information to verify a narrative requirement.
                 "average_rating",
                 "rating_count",
                 "weighted_rating",
+                "request_relevance_score",
+                "semantic_rank",
+                "personalized_rank_score",
                 "taste_match_score",
                 "taste_tag_matches",
                 "taste_genre_match",
