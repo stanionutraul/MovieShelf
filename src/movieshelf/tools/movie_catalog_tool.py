@@ -20,8 +20,12 @@ class MovieCatalogTool:
             if links["movieId"].duplicated().any():
                 raise ValueError("Movie links contain duplicate movieId values.")
 
+            external_id_columns = ["movieId", "imdbId"]
+            if "tmdbId" in links.columns:
+                external_id_columns.append("tmdbId")
+
             self.movies = self.movies.merge(
-                links[["movieId", "imdbId"]],
+                links[external_id_columns],
                 on="movieId",
                 how="left",
                 validate="one_to_one",

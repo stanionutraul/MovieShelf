@@ -11,6 +11,11 @@ class ExampleInterpretation(BaseModel):
         description="Exact movie title mentioned by the user."
     )
 
+    sentiment: Literal["liked", "disliked", "neutral"] = Field(
+        default="neutral",
+        description="How the user explicitly feels about this example movie.",
+    )
+
     relevant_mechanisms: list[str] = Field(
         default_factory=list,
         description="Narrative mechanisms relevant to the request."
@@ -83,6 +88,15 @@ class MovieRequest(BaseModel):
         ),
     )
 
+    requires_review_evidence: bool = Field(
+        default=False,
+        description=(
+            "True when a central or required subjective movie quality "
+            "must be supported by user-review evidence, such as acting "
+            "quality, chemistry, humor, or emotional impact."
+        ),
+    )
+
     required_criteria: list[str] = Field(
         default_factory=list,
         description="Explicit mandatory conditions."
@@ -91,6 +105,15 @@ class MovieRequest(BaseModel):
     preferred_criteria: list[str] = Field(
         default_factory=list,
         description="Desirable but non-mandatory characteristics."
+    )
+
+    avoid_criteria: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Explicitly disliked qualities to avoid when supported by "
+            "available evidence; these are soft preferences, not content "
+            "safety guarantees."
+        ),
     )
 
     non_constraints: list[str] = Field(

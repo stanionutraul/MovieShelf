@@ -28,6 +28,24 @@ PROFILE_FILES = {
     / "03_animation_adventure.zip",
 }
 PROMPTS = {
+    "holiday_contrast": (
+        "Cosy Christmas movies that are still actually good, like "
+        "'The Holiday' (I HATED 'Love Actually'). Hello! It doesn't need "
+        "to be romance or comedy specifically, but those are preferred. "
+        "I really enjoyed The Holiday. What I liked about it: positive "
+        "messages and morals, people actually talking to each other to "
+        "fall in love, lack of gender stereotyping, sex as a neutral or "
+        "positive thing, love interests who aren't douchebags, wholesome "
+        "side characters, and nice scenery. I found Love Actually creepy, "
+        "wholly unfunny, exhausting, and misogynistic. Full-on Hallmark "
+        "movies are too cloying. Any recommendations?"
+    ),
+    "side_character_spotlight": (
+        "Movies where a side character steals the whole thing? You know "
+        "when a side character is so good you kind of stop caring about "
+        "the main guy? Looking for movies like that, any genre, doesn't "
+        "matter how old."
+    ),
     "cozy": (
         "I’m looking for movies that are cozy, comforting, lighthearted, "
         "and don’t require too much mental energy. Something I can curl up "
@@ -57,6 +75,36 @@ PROMPTS = {
         "especially sexual crimes, creep me out. General murders are fine "
         "and cults are okay; I want to avoid stories about a stranger "
         "randomly killing or sexually assaulting someone."
+    ),
+    "ensemble_performance": (
+        "Movies where every single actor is giving their all to the "
+        "performance. I love when you’re watching a movie and every single "
+        "person is giving an amazing performance. I’m looking for some more "
+        "like that. I’m not picky about genre or anything like that."
+    ),
+    "subtle_romance": (
+        "Hi, I’ve been in the mood for a good romance movie but haven’t "
+        "found any that catch my eye. Here are the ones I enjoy: Moonlight, "
+        "The Lobster, Pride and Prejudice, Whisper of the Heart, and Happy "
+        "Feet. Here are a few that I have passed on: When Harry Met Sally, "
+        "Sense and Sensibility, Guernsey Literary and Potato Peel Society, "
+        "and In the Mood for Love. I prefer subtle romance over anything "
+        "gimmicky or hot. Eternal Sunshine was good but it was more "
+        "interesting than romantic. I’d also love suggestions with casts "
+        "that aren’t exclusively white."
+    ),
+    "invisible_guide": (
+        "Movies where the protagonist has an invisible sidekick or guide? "
+        "Someone that no one else can see or hear who is giving advice or "
+        "warnings or directions? I’m thinking of Al in Quantum Leap. He’s "
+        "a source of exposition, moral support, and plot information, but "
+        "no one else can see him. In Quantum Leap this character is a "
+        "hologram, but in other media this type of character could be "
+        "magical, imaginary, or maybe the main character doesn’t even "
+        "realize that other characters can’t see him. Not sure the genre. "
+        "I guess it depends if the character is a hologram, magical, or "
+        "imaginary (from either a reliable or unreliable narrator). Any "
+        "suggestions?"
     ),
 }
 

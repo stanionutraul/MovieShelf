@@ -68,6 +68,24 @@ def test_explicit_all_genre_mode_is_preserved():
     assert request.genres_match == "all"
 
 
+def test_subjective_required_quality_can_require_review_evidence():
+    llm = FakeLLM(_result(
+        intent_summary="Exceptional ensemble acting.",
+        required_criteria=["every actor gives an amazing performance"],
+        requires_review_evidence=True,
+    ))
+    analyzer = MovieRequestAnalyzer(llm=llm)
+
+    request = analyzer.analyze(
+        "Movies where every single actor is giving their all to the "
+        "performance."
+    )
+
+    assert request.requires_review_evidence is True
+    assert "requires_review_evidence" in llm.prompt
+    assert "ensemble performances" in llm.prompt
+
+
 def test_all_genre_mode_requires_explicit_all_language():
     analyzer = MovieRequestAnalyzer(llm=FakeLLM(_result(
         genres_include=["Drama", "Fantasy"],
@@ -141,6 +159,7 @@ def test_optional_romance_and_holiday_themes_are_not_search_criteria():
             "warm and comforting",
         ],
         preferred_criteria=["romantic or holiday-themed"],
+        avoid_criteria=["holiday themes"],
         genres_include=["Romance"],
         genres_exclude=["Romance"],
     )))
@@ -153,6 +172,7 @@ def test_optional_romance_and_holiday_themes_are_not_search_criteria():
     assert request.non_constraints == ["romantic", "holiday-themed"]
     assert request.required_criteria == ["warm and comforting"]
     assert request.preferred_criteria == []
+    assert request.avoid_criteria == []
     assert request.genres_include == []
     assert request.genres_exclude == []
 
@@ -320,3 +340,247 @@ def test_viewing_experience_does_not_infer_emotional_intensity():
     assert request.viewing_experience.emotional_intensity is None
     assert request.viewing_experience.mental_effort is None
     assert request.viewing_experience.pacing is None
+
+
+def test_exhausting_negative_example_does_not_imply_low_viewing_intensity():
+    analyzer = MovieRequestAnalyzer(FakeLLM(_result(
+        intent_summary="Find movies like the liked example.",
+        viewing_experience={
+            "atmosphere": ["cozy"],
+            "tone": ["wholesome"],
+            "mental_effort": "low",
+            "emotional_intensity": "low",
+            "pacing": "moderate",
+        },
+    )))
+
+    request = analyzer.analyze(
+        "I liked The Holiday, but found Love Actually exhausting and "
+        "misogynistic. I want a cozy movie with wholesome side characters."
+    )
+
+    assert request.viewing_experience.atmosphere == ["cozy"]
+    assert request.viewing_experience.tone == ["wholesome"]
+    assert request.viewing_experience.mental_effort is None
+    assert request.viewing_experience.emotional_intensity is None
+    assert request.viewing_experience.pacing is None
+
+
+def test_quoted_liked_and_disliked_examples_are_captured_if_llm_omits_them():
+    analyzer = MovieRequestAnalyzer(FakeLLM(_result()))
+
+    request = analyzer.analyze(
+        "I liked 'The Holiday' but hated 'Love Actually'."
+    )
+
+    assert [
+        (example.movie_title, example.sentiment)
+        for example in request.examples_interpretation
+    ] == [
+        ("The Holiday", "liked"),
+        ("Love Actually", "disliked"),
+    ]
+
+
+def test_negated_like_marks_a_quoted_example_as_disliked():
+    analyzer = MovieRequestAnalyzer(FakeLLM(_result()))
+
+    request = analyzer.analyze(
+        "I didn't like 'Movie One' but enjoyed 'Movie Two'."
+    )
+
+    assert [
+        (example.movie_title, example.sentiment)
+        for example in request.examples_interpretation
+    ] == [
+        ("Movie One", "disliked"),
+        ("Movie Two", "liked"),
+    ]
+
+
+def test_side_character_spotlight_request_is_not_misread_as_a_plot_twist():
+    llm = FakeLLM(_result(
+        intent_summary="An unpredictable and emotional story.",
+        narrative_mechanisms=[
+            "recontextualization",
+            "hidden information available to attentive viewers",
+        ],
+        required_criteria=[
+            "side character's impact overshadows main character",
+        ],
+        preferred_criteria=[
+            "side character's actions significantly alter the narrative",
+            "Memorable supporting character performance",
+        ],
+        avoid_criteria=["Main character focus"],
+        requires_plot_evidence=False,
+        viewing_experience={
+            "atmosphere": ["emotional"],
+            "tone": ["unpredictable"],
+            "mental_effort": "moderate",
+            "emotional_intensity": "moderate",
+            "pacing": "moderate",
+        },
+    ))
+    analyzer = MovieRequestAnalyzer(llm=llm)
+
+    request = analyzer.analyze(
+        "Movies where a side character steals the whole thing? You know "
+        "when a side character is so good you kind of stop caring about "
+        "the main guy? Looking for movies like that, any genre, doesn't "
+        "matter how old."
+    )
+
+    assert request.intent_summary == (
+        "Find movies where a memorable supporting character or performance "
+        "draws attention away from the protagonist."
+    )
+    assert request.required_criteria == [
+        "A memorable supporting character or performance that "
+        "overshadows the protagonist."
+    ]
+    assert request.preferred_criteria == []
+    assert request.avoid_criteria == []
+    assert request.narrative_mechanisms == []
+    assert request.requires_plot_evidence is False
+    assert request.genres_include == []
+    assert request.release_year_from is None
+    assert request.release_year_to is None
+    assert request.viewing_experience.atmosphere == []
+    assert request.viewing_experience.tone == []
+    assert request.viewing_experience.mental_effort is None
+    assert request.viewing_experience.emotional_intensity is None
+    assert request.viewing_experience.pacing is None
+
+
+def test_wholesome_side_characters_do_not_replace_the_main_request():
+    llm = FakeLLM(_result(
+        intent_summary=(
+            "Find cosy Christmas movies like The Holiday with positive "
+            "messages and sincere relationships."
+        ),
+        required_criteria=[
+            "A cosy Christmas setting.",
+            "positive messages",
+        ],
+        preferred_criteria=[
+            "romance",
+            "comedy",
+            "positive messages",
+            "people talking to each other",
+            "lack of gender stereotyping",
+            "wholesome side characters",
+            "nice scenery",
+        ],
+        avoid_criteria=[
+            "creepy humor",
+            "unfunny writing",
+            "exhausting tone",
+            "misogynistic relationships",
+            "cloying sentimentality",
+        ],
+        non_constraints=["romance", "comedy"],
+        genres_include=["Romance", "Comedy"],
+        examples_interpretation=[
+            {
+                "movie_title": "The Holiday",
+                "sentiment": "liked",
+                "relevant_mechanisms": [],
+                "explanation": "Positive example.",
+            },
+            {
+                "movie_title": "Love Actually",
+                "sentiment": "disliked",
+                "relevant_mechanisms": [],
+                "explanation": "Negative example.",
+            },
+        ],
+    ))
+    analyzer = MovieRequestAnalyzer(llm=llm)
+    prompt = (
+        "Cosy Christmas movies that are still actually good, like "
+        "'The Holiday' (I HATED 'Love Actually'). It doesn't need to be "
+        "romance or comedy specifically, but those are preferred. I liked "
+        "positive messages, people talking to each other to fall in love, "
+        "lack of gender stereotyping, wholesome side characters, and nice "
+        "scenery. I found Love Actually creepy, unfunny, exhausting, and "
+        "misogynistic. Full-on Hallmark movies are too cloying."
+    )
+
+    request = analyzer.analyze(prompt)
+
+    assert "Christmas" in request.intent_summary
+    assert request.required_criteria == ["A cosy Christmas setting."]
+    assert request.preferred_criteria == [
+        "romance",
+        "comedy",
+        "positive messages",
+        "people talking to each other",
+        "lack of gender stereotyping",
+        "wholesome side characters",
+        "nice scenery",
+    ]
+    assert request.avoid_criteria == [
+        "creepy humor",
+        "unfunny writing",
+        "exhausting tone",
+        "misogynistic relationships",
+        "cloying sentimentality",
+    ]
+    assert request.non_constraints == ["romance", "comedy"]
+    assert request.genres_include == []
+    assert [
+        (example.movie_title, example.sentiment)
+        for example in request.examples_interpretation
+    ] == [
+        ("The Holiday", "liked"),
+        ("Love Actually", "disliked"),
+    ]
+    assert "overshadows the protagonist" not in request.intent_summary
+
+
+def test_plot_premise_requires_verified_plot_evidence_even_if_llm_misses_it():
+    analyzer = MovieRequestAnalyzer(FakeLLM(_result(
+        intent_summary="Find movies matching the request.",
+        required_criteria=[
+            "The protagonist has an invisible sidekick or guide.",
+        ],
+        preferred_criteria=[
+            "The sidekick gives advice, warnings, or directions.",
+        ],
+        requires_plot_evidence=False,
+    )))
+
+    request = analyzer.analyze(
+        "Movies where the protagonist has an invisible sidekick or guide "
+        "who gives advice, warnings, or directions."
+    )
+
+    assert request.requires_plot_evidence is True
+
+
+def test_romance_preference_does_not_require_plot_evidence():
+    analyzer = MovieRequestAnalyzer(FakeLLM(_result(
+        intent_summary="Find subtle romance movies.",
+        required_criteria=["A romance movie."],
+        requires_plot_evidence=False,
+    )))
+
+    request = analyzer.analyze("I want a subtle romance movie.")
+
+    assert request.requires_plot_evidence is False
+
+
+def test_narrative_depth_preference_does_not_require_plot_evidence():
+    analyzer = MovieRequestAnalyzer(FakeLLM(_result(
+        intent_summary="Find romance movies with narrative depth.",
+        required_criteria=["A romance movie."],
+        preferred_criteria=["Narrative depth."],
+        requires_plot_evidence=False,
+    )))
+
+    request = analyzer.analyze(
+        "I want a subtle romance with narrative depth."
+    )
+
+    assert request.requires_plot_evidence is False

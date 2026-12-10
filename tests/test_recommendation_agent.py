@@ -135,7 +135,11 @@ def _context(**request_values):
     return RecommendationContext(movie_request=MovieRequest(**values))
 
 
-def _final_response(movie_id=10, uncertainty="The plot is not verified."):
+def _final_response(
+    movie_id=10,
+    uncertainty="The plot is not verified.",
+    evidence=None,
+):
     return _response(json.dumps({
         "recommendations": [
             {
@@ -147,6 +151,7 @@ def _final_response(movie_id=10, uncertainty="The plot is not verified."):
                 ),
                 "reason": "The catalog tags suggest a possible match.",
                 "uncertainty": uncertainty,
+                "evidence": evidence or [],
             }
         ]
     }))
@@ -169,7 +174,11 @@ def test_narrative_request_continues_without_a_qwen_tool_call():
     assert "Catalog Movie 10" in result
     assert len(llm.messages) == 1
     assert len(llm.structured_prompts) == 1
-    assert len(catalog.tag_queries) == 3
+    assert catalog.tag_queries == [
+        "secret agency",
+        "supernatural anomalies",
+        "science fiction",
+    ]
     assert [tool["function"]["name"] for tool in llm.tools[0]] == [
         "search_movies",
         "filter_movies",
@@ -281,7 +290,10 @@ def test_narrative_candidate_selection_excludes_unindexed_tag_matches():
 
     candidates = agent._select_balanced_candidates(
         [("cozy vibe", [unindexed_movie, indexed_movie])],
-        _context(),
+        RecommendationContext(movie_request=MovieRequest(
+            intent_summary="A cozy vibe.",
+            required_criteria=["cozy vibe"],
+        )),
         allowed_movie_ids={2},
     )
 
@@ -356,6 +368,8 @@ def test_taste_profile_is_included_as_a_personalization_signal():
         "genres": ["Drama", "Mystery"],
     }
     assert "personalize" in payload["instructions"]
+    assert "Request relevance is primary" in payload["instructions"]
+    assert "equally weighted signals" not in payload["instructions"]
 
 
 def test_taste_only_request_retrieves_movies_from_preferred_genres():
@@ -452,7 +466,7 @@ def test_distinct_synthetic_profiles_give_model_distinct_rating_examples():
     assert musical_taste["rated_movie_examples"][0]["title"] == "Cats"
 
 
-def test_taste_genre_ratings_contribute_to_combined_candidate_rank():
+def test_taste_genre_preferences_rank_candidates_with_equal_relevance():
     catalog = FakeCatalogTool({
         "thoughtful": [
             _movie(10, genres="Drama"),
@@ -560,13 +574,70 @@ def test_catalog_quality_softly_breaks_equal_relevance_ties():
     assert [candidate["movieId"] for candidate in ranked] == [2, 1]
 
 
-def test_request_and_letterboxd_taste_have_equal_rank_fusion_weight():
+def test_weak_low_confidence_rating_cannot_be_promoted_by_taste_alone():
+    taste = UserTasteContext(
+        tag_rating_summary=[
+            {"tag": "bollywood", "average_rating": 5.0, "rated_movie_count": 5},
+            {"tag": "classic", "average_rating": 4.0, "rated_movie_count": 5},
+            {"tag": "romance", "average_rating": 3.5, "rated_movie_count": 5},
+        ],
+    )
+    candidates = [
+        {
+            **_movie(
+                1,
+                title="Low-Rated Film (2008)",
+                average_rating=1.6,
+                rating_count=10,
+            ),
+            "weighted_rating": 3.52,
+            "request_relevance_score": 0.03,
+        },
+        {
+            **_movie(
+                2,
+                title="Well-Rated Film (2008)",
+                average_rating=4.2,
+                rating_count=50000,
+            ),
+            "weighted_rating": 4.15,
+            "request_relevance_score": 0.03,
+        },
+        {
+            **_movie(
+                3,
+                title="Middle-Rated Film (2008)",
+                average_rating=3.9,
+                rating_count=1000,
+            ),
+            "weighted_rating": 3.85,
+            "request_relevance_score": 0.03,
+        },
+    ]
+    catalog = FakeCatalogTool(catalog_tags=pd.DataFrame([
+        {"movieId": 1, "tag": "bollywood", "tag_count": 1},
+        {"movieId": 2, "tag": "classic", "tag_count": 1},
+        {"movieId": 3, "tag": "romance", "tag_count": 1},
+    ]))
+    agent = RecommendationAgent(catalog_tool=catalog, llm=FakeLLM([]))
+
+    ranked = agent._personalize_candidates(candidates, taste)
+
+    assert [candidate["movieId"] for candidate in ranked] == [2, 1, 3]
+
+
+def test_request_relevance_precedes_taste_and_taste_breaks_relevance_ties():
     taste = UserTasteContext(
         tag_rating_summary=[
             {
                 "tag": "warm",
                 "average_rating": 4.8,
                 "rated_movie_count": 8,
+            },
+            {
+                "tag": "gentle",
+                "average_rating": 3.8,
+                "rated_movie_count": 5,
             },
             {
                 "tag": "bleak",
@@ -586,12 +657,12 @@ def test_request_and_letterboxd_taste_have_equal_rank_fusion_weight():
         },
         {
             **_movie(3),
-            "request_relevance_score": 0.01,
+            "request_relevance_score": 0.02,
         },
     ]
     catalog_tags = pd.DataFrame([
         {"movieId": 1, "tag": "bleak", "tag_count": 2},
-        {"movieId": 2, "tag": "warm", "tag_count": 2},
+        {"movieId": 2, "tag": "gentle", "tag_count": 2},
         {"movieId": 3, "tag": "warm", "tag_count": 2},
     ])
     agent = RecommendationAgent(
@@ -601,12 +672,181 @@ def test_request_and_letterboxd_taste_have_equal_rank_fusion_weight():
 
     ranked = agent._personalize_candidates(candidates, taste)
 
-    assert [candidate["movieId"] for candidate in ranked] == [2, 1, 3]
+    assert [candidate["movieId"] for candidate in ranked] == [1, 3, 2]
     taste_scores = {
         candidate["movieId"]: candidate["taste_match_score"]
         for candidate in ranked
     }
-    assert taste_scores[2] > taste_scores[1]
+    assert taste_scores[1] < taste_scores[2] < taste_scores[3]
+
+
+def test_letterboxd_can_reorder_semantically_comparable_candidates():
+    taste = UserTasteContext(
+        tag_rating_summary=[
+            {
+                "tag": "bleak",
+                "average_rating": 1.5,
+                "rated_movie_count": 8,
+            },
+            {
+                "tag": "warm",
+                "average_rating": 4.8,
+                "rated_movie_count": 8,
+            },
+            {
+                "tag": "favorite",
+                "average_rating": 5.0,
+                "rated_movie_count": 8,
+            },
+        ],
+    )
+    candidates = [
+        {**_movie(1), "request_relevance_score": 0.8044},
+        {**_movie(2), "request_relevance_score": 0.8043},
+        {**_movie(3), "request_relevance_score": 0.75},
+    ]
+    catalog_tags = pd.DataFrame([
+        {"movieId": 1, "tag": "bleak", "tag_count": 2},
+        {"movieId": 2, "tag": "warm", "tag_count": 2},
+        {"movieId": 3, "tag": "favorite", "tag_count": 2},
+    ])
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(catalog_tags=catalog_tags),
+        llm=FakeLLM([]),
+    )
+
+    ranked = agent._personalize_candidates(candidates, taste)
+
+    assert [candidate["movieId"] for candidate in ranked] == [2, 1, 3]
+
+
+def test_letterboxd_personalizes_semantic_candidates_without_tag_matches():
+    catalog = FakeCatalogTool()
+    agent = RecommendationAgent(catalog_tool=catalog, llm=FakeLLM([]))
+    candidates = [
+        {
+            **_movie(1, genres="Drama"),
+            "semantic_score": 0.8054,
+        },
+        {
+            **_movie(2, genres="Comedy"),
+            "semantic_score": 0.8053,
+        },
+    ]
+    request = MovieRequest(intent_summary="Find a good movie.")
+    taste = UserTasteContext(
+        genre_rating_summary=[
+            {
+                "genre": "Drama",
+                "average_rating": 2.0,
+                "rated_movie_count": 20,
+            },
+            {
+                "genre": "Comedy",
+                "average_rating": 4.8,
+                "rated_movie_count": 20,
+            },
+        ],
+    )
+
+    generic = agent._select_balanced_candidates(
+        [],
+        RecommendationContext(movie_request=request),
+        seed_candidates=candidates,
+    )
+    personalized = agent._select_balanced_candidates(
+        [],
+        RecommendationContext(
+            movie_request=request,
+            taste_context=taste,
+        ),
+        seed_candidates=candidates,
+    )
+
+    assert [candidate["movieId"] for candidate in generic] == [1, 2]
+    assert [candidate["movieId"] for candidate in personalized] == [2, 1]
+
+
+def test_taste_changes_order_for_candidates_with_equal_tag_relevance():
+    query_results = [(
+        "steals the show",
+        [_movie(1), _movie(2)],
+    )]
+    context = RecommendationContext(
+        movie_request=MovieRequest(
+            intent_summary="A side character steals the show.",
+            required_criteria=["A scene-stealing supporting character."],
+        ),
+    )
+    catalog = FakeCatalogTool(
+        catalog_tags=pd.DataFrame([
+            {"movieId": 1, "tag": "bleak", "tag_count": 1},
+            {"movieId": 2, "tag": "warm", "tag_count": 1},
+        ]),
+    )
+    agent = RecommendationAgent(catalog_tool=catalog, llm=FakeLLM([]))
+
+    generic_order = agent._select_balanced_candidates(
+        query_results,
+        context,
+        seed_candidates=[_movie(1), _movie(2)],
+    )
+    personalized_order = agent._select_balanced_candidates(
+        query_results,
+        context.model_copy(update={
+            "taste_context": UserTasteContext(
+                tag_rating_summary=[
+                    {
+                        "tag": "bleak",
+                        "average_rating": 1.5,
+                        "rated_movie_count": 8,
+                    },
+                    {
+                        "tag": "warm",
+                        "average_rating": 4.8,
+                        "rated_movie_count": 8,
+                    },
+                ],
+            ),
+        }),
+        seed_candidates=[_movie(1), _movie(2)],
+    )
+
+    assert [candidate["movieId"] for candidate in generic_order] == [1, 2]
+    assert [candidate["movieId"] for candidate in personalized_order] == [
+        2,
+        1,
+    ]
+    assert (
+        personalized_order[0]["request_relevance_score"]
+        == personalized_order[1]["request_relevance_score"]
+    )
+
+
+def test_semantic_retrieval_score_is_preserved_when_personalizing():
+    taste = UserTasteContext(
+        tag_rating_summary=[
+            {
+                "tag": "warm",
+                "average_rating": 4.8,
+                "rated_movie_count": 8,
+            },
+        ],
+    )
+    catalog = FakeCatalogTool(
+        catalog_tags=pd.DataFrame([
+            {"movieId": 2, "tag": "warm", "tag_count": 2},
+        ]),
+    )
+    candidates = [
+        {**_movie(1), "retrieval_score": 0.9},
+        {**_movie(2), "retrieval_score": 0.8},
+    ]
+    agent = RecommendationAgent(catalog_tool=catalog, llm=FakeLLM([]))
+
+    ranked = agent._personalize_candidates(candidates, taste)
+
+    assert [candidate["movieId"] for candidate in ranked] == [1, 2]
 
 
 def test_letterboxd_only_candidate_pool_excludes_watched_movies():
@@ -694,7 +934,7 @@ def test_letterboxd_only_candidates_do_not_expand_a_text_retrieval_pool():
 
 
 
-def test_letterboxd_only_candidates_can_expand_an_incomplete_request_pool():
+def test_letterboxd_only_candidates_do_not_expand_a_request_pool():
     taste = UserTasteContext(
         tag_rating_summary=[
             {
@@ -748,29 +988,10 @@ def test_letterboxd_only_candidates_can_expand_an_incomplete_request_pool():
         taste_candidates=taste_candidates,
     )
 
-    selected_ids = [candidate["movieId"] for candidate in selected]
-
-    
-
-    assert 1 in selected_ids
-    assert 2 in selected_ids
-    assert {20, 21, 22}.issubset(selected_ids)
-    assert all(
-        candidate["discovery_source"] == "letterboxd"
-        for candidate in selected
-        if candidate["movieId"] in {20, 21, 22}
-    )
-
-    letterboxd_order = [
-        candidate["movieId"]
-        for candidate in selected
-        if candidate.get("discovery_source") == "letterboxd"
-    ]
-
-    assert letterboxd_order == [20, 21, 22]
+    assert [candidate["movieId"] for candidate in selected] == [1, 2]
 
 
-def test_letterboxd_scores_do_not_boost_semantic_only_candidates():
+def test_letterboxd_personalizes_semantic_candidates_using_tag_evidence():
     taste = UserTasteContext(
         tag_rating_summary=[
             {
@@ -809,8 +1030,8 @@ def test_letterboxd_scores_do_not_boost_semantic_only_candidates():
     )
 
     assert [movie["movieId"] for movie in selected] == [1]
-    assert "taste_match_score" not in selected[0]
-    assert "taste_tag_matches" not in selected[0]
+    assert selected[0]["taste_match_score"] == 4.8
+    assert selected[0]["taste_tag_matches"] == ["warm"]
 
 
 def test_multiple_tag_searches_prioritize_cross_query_matches():
@@ -839,7 +1060,7 @@ def test_multiple_tag_searches_prioritize_cross_query_matches():
         agent.INITIAL_CANDIDATE_LIMIT * agent.TAG_SEARCH_RESULT_MULTIPLIER,
     ] * 2
     assert [candidate["movieId"] for candidate in candidates] == [
-        50, 1, 9, 2, 10, 3, 11, 4,
+        50, 1, 2, 3, 4, 5, 6, 7,
     ]
     assert len(candidates) == agent.INITIAL_CANDIDATE_LIMIT
 
@@ -936,8 +1157,22 @@ def test_catalog_search_ignores_unavailable_metadata_and_unseen_wording():
 
 def test_catalog_search_uses_both_intent_summary_and_preferences():
     request = MovieRequest(
-        intent_summary="A warm, low-effort movie for a cozy evening.",
+        intent_summary=(
+            "A warm, low-effort movie like Love Actually for a cozy evening."
+        ),
         preferred_criteria=["lighthearted", "comforting"],
+        examples_interpretation=[
+            {
+                "movie_title": "The Holiday",
+                "sentiment": "liked",
+                "explanation": "A positive example.",
+            },
+            {
+                "movie_title": "Love Actually",
+                "sentiment": "disliked",
+                "explanation": "A negative counterexample.",
+            },
+        ],
     )
 
     query = RecommendationAgent._catalog_search_query(request)
@@ -946,6 +1181,157 @@ def test_catalog_search_uses_both_intent_summary_and_preferences():
     assert "low-effort" in query
     assert "lighthearted" in query
     assert "comforting" in query
+    assert "Holiday" in query
+    assert "Love" not in query
+
+
+def test_catalog_search_preserves_relations_between_request_concepts():
+    request = MovieRequest(
+        intent_summary=(
+            "The protagonist has an invisible sidekick or guide who gives "
+            "advice, warnings, and directions."
+        ),
+        required_criteria=[
+            "The sidekick is not visible or audible to other characters.",
+        ],
+        preferred_criteria=["The entity may be a hologram or imaginary."],
+    )
+
+    query = RecommendationAgent._catalog_search_query(request)
+
+    assert "invisible sidekick or guide" in query
+    assert "not visible or audible" in query
+    assert "hologram or imaginary" in query
+
+
+def test_required_tag_search_does_not_use_incidental_single_word_matches():
+    christmas_movie = _movie(
+        1,
+        title="Christmas Film (2020)",
+        genres="Comedy|Romance",
+    )
+    catalog = FakeCatalogTool({"Christmas": [christmas_movie]})
+    agent = RecommendationAgent(catalog_tool=catalog, llm=FakeLLM([]))
+    context = RecommendationContext(movie_request=MovieRequest(
+        intent_summary="Find a cozy Christmas movie.",
+        required_criteria=["cozy Christmas setting"],
+    ))
+
+    candidates = agent._initial_retrieval(context)
+
+    assert catalog.tag_queries == [
+        "cozy Christmas",
+        "warm",
+        "heartwarming",
+        "feel-good",
+        "feel good",
+        "lighthearted",
+        "comforting",
+    ]
+    assert candidates == []
+
+
+def test_required_tag_match_outranks_a_soft_preference_tag_match():
+    context = RecommendationContext(movie_request=MovieRequest(
+        intent_summary="Find a cozy Christmas movie.",
+        required_criteria=["Christmas setting"],
+        preferred_criteria=["feel-good"],
+    ))
+    christmas_movie = _movie(
+        1,
+        title="Christmas Film (2020)",
+        genres="Comedy|Romance",
+        average_rating=3.0,
+    )
+    feel_good_movie = _movie(
+        2,
+        title="Feel-Good Film (2020)",
+        genres="Drama",
+        average_rating=5.0,
+    )
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+
+    candidates = agent._select_balanced_candidates(
+        [
+            ("Christmas", [christmas_movie]),
+            ("feel-good", [feel_good_movie]),
+        ],
+        context,
+        seed_candidates=[feel_good_movie],
+    )
+
+    assert candidates[0]["movieId"] == 1
+    assert (
+        candidates[0]["request_relevance_score"]
+        > candidates[1]["request_relevance_score"]
+    )
+
+
+def test_rated_example_movies_are_excluded_without_a_profile():
+    context = RecommendationContext(
+        movie_request=MovieRequest(
+            intent_summary="Find movies like the liked example.",
+            examples_interpretation=[
+                {
+                    "movie_title": "The Holiday",
+                    "sentiment": "liked",
+                    "explanation": "The user enjoyed this example.",
+                },
+                {
+                    "movie_title": "Love Actually",
+                    "sentiment": "disliked",
+                    "explanation": "The user explicitly hated it.",
+                },
+            ],
+        ),
+    )
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+
+    assert not agent._matches_explicit_filters(
+        _movie(1, title="Love Actually (2003)"),
+        context,
+    )
+    assert not agent._matches_explicit_filters(
+        _movie(2, title="Holiday, The (2006)"),
+        context,
+    )
+    assert agent._matches_explicit_filters(
+        _movie(3, title="Different Movie (2006)"),
+        context,
+    )
+
+
+def test_unparsed_catalog_title_mentions_are_still_excluded():
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+    context = RecommendationContext(
+        original_request=(
+            "Eternal Sunshine was good, but more interesting than romantic."
+        ),
+        movie_request=MovieRequest(
+            intent_summary="Find subtle romance movies.",
+        ),
+    )
+
+    assert not agent._matches_explicit_filters(
+        _movie(
+            1,
+            title="Eternal Sunshine of the Spotless Mind (2004)",
+        ),
+        context,
+    )
+    assert agent._matches_explicit_filters(
+        _movie(2, title="Sunshine (2007)"),
+        context,
+    )
 
 
 def test_search_candidates_apply_hard_year_and_genre_constraints():
@@ -1012,6 +1398,79 @@ def test_search_candidates_use_semantic_relevance_not_rating_adjusted_score():
     assert candidates[0]["retrieval_score"] == 0.61
 
 
+def test_search_candidates_oversample_before_excluding_watched_movies():
+    class SemanticSearchEngine:
+        requested_limit = None
+
+        def search(self, query, n):
+            self.requested_limit = n
+            return pd.DataFrame([
+                {"movieId": movie_id, "semantic_score": 1 - movie_id / 1000}
+                for movie_id in range(1, n + 1)
+            ])
+
+    watched_movie_ids = list(range(1, 102))
+    taste = UserTasteContext(watched_movie_ids=watched_movie_ids)
+    request = MovieRequest(intent_summary="Romance movies.")
+    context = RecommendationContext(
+        movie_request=request,
+        taste_context=taste,
+    )
+    catalog = FakeCatalogTool()
+    catalog.movies = pd.DataFrame([
+        _movie(movie_id)
+        for movie_id in range(1, 110)
+    ])
+    search_engine = SemanticSearchEngine()
+    agent = RecommendationAgent(
+        catalog_tool=catalog,
+        llm=FakeLLM([]),
+        search_engine=search_engine,
+    )
+
+    candidates = agent._search_catalog_candidates(request, context)
+
+    assert search_engine.requested_limit == 109
+    assert [candidate["movieId"] for candidate in candidates] == list(
+        range(102, 110)
+    )
+
+
+def test_narrative_requests_search_a_broader_pool_before_plot_filtering():
+    class SemanticSearchEngine:
+        requested_limit = None
+
+        def search(self, query, n):
+            self.requested_limit = n
+            return pd.DataFrame([
+                {"movieId": 1, "semantic_score": 0.61},
+            ])
+
+    catalog = FakeCatalogTool()
+    catalog.movies = pd.DataFrame([_movie(1)])
+    search_engine = SemanticSearchEngine()
+    request = MovieRequest(
+        intent_summary="A protagonist meets an imaginary guide.",
+        required_criteria=["The protagonist meets an imaginary guide."],
+        requires_plot_evidence=True,
+    )
+    agent = RecommendationAgent(
+        catalog_tool=catalog,
+        llm=FakeLLM([]),
+        search_engine=search_engine,
+    )
+
+    agent._search_catalog_candidates(
+        request,
+        RecommendationContext(movie_request=request),
+    )
+
+    assert (
+        search_engine.requested_limit
+        == agent.NARRATIVE_RETRIEVAL_CANDIDATE_LIMIT
+    )
+
+
 def test_final_validation_rejects_recommendations_outside_requested_decade():
     context = RecommendationContext(
         movie_request=MovieRequest(
@@ -1039,6 +1498,36 @@ def test_final_validation_rejects_recommendations_outside_requested_decade():
     assert "Nu am putut valida" in result
 
 
+def test_final_render_preserves_personalized_candidate_order():
+    candidates = {
+        1: {
+            **_movie(1, title="Higher-ranked Film (2000)"),
+            "personalized_rank": 1,
+        },
+        2: {
+            **_movie(2, title="Lower-ranked Film (2001)"),
+            "personalized_rank": 2,
+        },
+    }
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+
+    result = agent._render_validated_recommendations(
+        [
+            {"movieId": 2, "description": "Second."},
+            {"movieId": 1, "description": "First."},
+        ],
+        candidates,
+        RecommendationContext(),
+    )
+
+    assert result.index("Higher-ranked Film") < result.index(
+        "Lower-ranked Film"
+    )
+
+
 def test_narrative_phrases_expand_to_catalog_tag_vocabulary():
     request = MovieRequest(
         intent_summary="A psychological film with shocking, unpredictable twists.",
@@ -1062,6 +1551,57 @@ def test_narrative_phrases_expand_to_catalog_tag_vocabulary():
     assert "unpredictable" in queries
     assert "twist" in queries
     assert "ambiguous" in queries
+
+
+def test_side_character_spotlight_expands_to_catalog_tag_vocabulary():
+    request = MovieRequest(
+        intent_summary=(
+            "A memorable supporting character draws attention away from "
+            "the protagonist."
+        ),
+        required_criteria=[
+            "A memorable supporting character or performance that "
+            "overshadows the protagonist."
+        ],
+        requires_plot_evidence=True,
+    )
+
+    queries = RecommendationAgent._tag_search_queries(
+        request,
+        "Movies where a side character steals the whole thing? You know "
+        "when a side character is so good you kind of stop caring about "
+        "the main guy?",
+    )
+
+    assert "supporting characters" in queries
+    assert "memorable characters" in queries
+    assert "steals the show" in queries
+
+
+def test_wholesome_side_character_preference_does_not_trigger_spotlight_search():
+    request_text = (
+        "Cosy Christmas films with positive messages and wholesome side "
+        "characters; full-on Hallmark movies are too cloying."
+    )
+    request = MovieRequest(
+        intent_summary="Find cosy Christmas movies with positive messages.",
+        preferred_criteria=["wholesome side characters"],
+    )
+    context = RecommendationContext(
+        original_request=request_text,
+        movie_request=request,
+    )
+
+    queries = RecommendationAgent._tag_search_queries(
+        request,
+        request_text,
+    )
+
+    assert not RecommendationAgent._is_side_character_spotlight_request(
+        context
+    )
+    assert "steals the show" not in queries
+    assert "supporting characters" in queries
 
 
 def test_original_mood_request_expands_catalog_tag_searches():
@@ -1102,6 +1642,34 @@ def test_vampire_request_searches_subject_and_predatory_evidence_not_foreshadowi
     assert "vampire" in queries
     assert "blood" in queries
     assert "foreshadowing" not in queries
+
+
+def test_tag_search_does_not_reduce_narrative_criteria_to_single_words():
+    request = MovieRequest(
+        intent_summary=(
+            "The protagonist has an invisible sidekick who gives advice."
+        ),
+        required_criteria=[
+            "The protagonist has an invisible sidekick or guide.",
+            "The sidekick is not visible or audible to other characters.",
+        ],
+        preferred_criteria=[
+            "The sidekick gives exposition, moral support, and plot information.",
+            "The entity may be a hologram, magical, or imaginary.",
+        ],
+    )
+
+    queries = RecommendationAgent._tag_search_queries(request)
+
+    assert any("invisible sidekick" in query for query in queries)
+    assert "moral support" in queries
+    assert "plot information" in queries
+    assert not {
+        "guide",
+        "moral",
+        "information",
+        "others",
+    }.intersection(queries)
 
 
 def test_vampire_candidates_matching_subject_and_style_beat_unrelated_tag_hits():
@@ -1352,6 +1920,59 @@ def test_narrative_recommendations_always_show_catalog_limitations():
     assert "Nu pot confirma criteriile narative" in result
 
 
+def test_spotlight_request_uses_direct_user_tag_evidence_without_a_synopsis():
+    catalog = FakeCatalogTool(
+        query_results={
+            "steals the show": [
+                _movie(1, title="Thor (2011)", genres="Action|Adventure"),
+            ],
+            "supporting characters": [
+                _movie(2, title="Generic Supporting Film (2010)"),
+            ],
+        },
+        details={
+            1: [{"tag": "Loki steals the show", "tag_count": 5}],
+            2: [{"tag": "supporting characters", "tag_count": 1}],
+        },
+    )
+    request_text = (
+        "Movies where a side character steals the whole thing? You know "
+        "when a side character is so good you kind of stop caring about "
+        "the main guy?"
+    )
+    context = RecommendationContext(
+        original_request=request_text,
+        movie_request=MovieRequest(
+            intent_summary=(
+                "Find movies where a memorable supporting character draws "
+                "attention away from the protagonist."
+            ),
+            required_criteria=[
+                "A memorable supporting character or performance that "
+                "overshadows the protagonist."
+            ],
+            requires_plot_evidence=False,
+        ),
+    )
+    llm = FakeLLM([
+        _response("No tool call."),
+        _final_response(1),
+    ])
+    agent = RecommendationAgent(
+        catalog_tool=catalog,
+        llm=llm,
+        synopsis_tool=FakeSynopsisTool(),
+    )
+
+    result = agent.run(context)
+
+    assert "Thor (2011)" in result
+    assert "Loki steals the show" in result
+    assert "Generic Supporting Film" not in result
+    assert not llm.messages
+    assert not llm.structured_prompts
+
+
 def test_narrative_requests_use_only_candidates_with_verified_synopses():
     catalog = FakeCatalogTool({
         "secret agency": [_movie(10), _movie(11)],
@@ -1359,7 +1980,9 @@ def test_narrative_requests_use_only_candidates_with_verified_synopses():
     })
     synopsis = {
         "plot_summary": (
-            "A former prisoner tries to rebuild his life after release."
+            "A former prisoner who worked for a secret agency returns to "
+            "investigate supernatural anomalies and rebuild his life after "
+            "release."
         ),
         "narrative_source": {
             "title": "Example film",
@@ -1375,7 +1998,19 @@ def test_narrative_requests_use_only_candidates_with_verified_synopses():
     synopsis_tool = FakeSynopsisTool({10: synopsis})
     llm = FakeLLM([
         _response("No tool call."),
-        _final_response(10),
+        _final_response(
+            10,
+            evidence=[
+                {
+                    "criterion": "secret agency",
+                    "quote": "worked for a secret agency",
+                },
+                {
+                    "criterion": "supernatural anomalies",
+                    "quote": "investigate supernatural anomalies",
+                },
+            ],
+        ),
     ])
     agent = RecommendationAgent(
         catalog_tool=catalog,
@@ -1395,6 +2030,133 @@ def test_narrative_requests_use_only_candidates_with_verified_synopses():
         "plot_summary"
     ] == synopsis["plot_summary"]
     assert "narrative_source" not in json.dumps(final_payload)
+
+
+def test_required_subjective_criteria_need_matching_review_quotes():
+    criterion = "every actor gives an amazing performance"
+    context = RecommendationContext(
+        movie_request=MovieRequest(
+            intent_summary="Exceptional ensemble acting.",
+            required_criteria=[criterion],
+            requires_review_evidence=True,
+        ),
+    )
+    candidate = {
+        **_movie(10),
+        "review_evidence": {
+            "reviews": [
+                {
+                    "excerpt": (
+                        "Every actor gives an amazing performance from "
+                        "start to finish."
+                    ),
+                },
+            ],
+        },
+    }
+    valid_response = _response(json.dumps({
+        "recommendations": [
+            {
+                "movieId": 10,
+                "review_evidence": [
+                    {
+                        "criterion": criterion,
+                        "quote": "Every actor gives an amazing performance",
+                    },
+                ],
+            },
+        ],
+    }))
+    valid_llm = FakeLLM([valid_response])
+    valid_agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=valid_llm,
+    )
+    valid_result = valid_agent._generate_final_answer(
+        context,
+        {10: candidate},
+    )
+
+    invalid_response = _response(json.dumps({
+        "recommendations": [
+            {
+                "movieId": 10,
+                "review_evidence": [
+                    {
+                        "criterion": criterion,
+                        "quote": "A compelling and moving film",
+                    },
+                ],
+            },
+        ],
+    }))
+    invalid_agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([invalid_response]),
+    )
+    invalid_result = invalid_agent._generate_final_answer(
+        context,
+        {10: candidate},
+    )
+
+    assert "Catalog Movie 10" in valid_result
+    assert "Nu am găsit recomandări cu dovezi din review-uri" in invalid_result
+    valid_prompt = json.loads(valid_llm.structured_prompts[0])
+    assert "quote a verbatim substring" in valid_prompt["instructions"]
+    assert valid_prompt["validated_catalog_candidates"][0][
+        "review_evidence"
+    ] == candidate["review_evidence"]
+
+
+def test_narrative_recommendation_requires_exact_evidence_for_each_criterion():
+    context = RecommendationContext(movie_request=MovieRequest(
+        intent_summary="A protagonist meets an imaginary guide.",
+        required_criteria=[
+            "The protagonist meets an imaginary guide.",
+            "The guide gives warnings.",
+        ],
+        requires_plot_evidence=True,
+    ))
+    candidate = {
+        "plot_summary": (
+            "The protagonist meets an imaginary guide who gives warnings."
+        ),
+    }
+    recommendation = {
+        "evidence": [
+            {
+                "criterion": "The protagonist meets an imaginary guide.",
+                "quote": "The protagonist meets an imaginary guide",
+            },
+            {
+                "criterion": "The guide gives warnings.",
+                "quote": "who gives warnings",
+            },
+        ],
+    }
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+        synopsis_tool=FakeSynopsisTool(),
+    )
+
+    assert agent._has_required_narrative_evidence(
+        recommendation,
+        candidate,
+        context,
+    )
+    assert not agent._has_required_narrative_evidence(
+        {
+            "evidence": [
+                {
+                    "criterion": "The protagonist meets an imaginary guide.",
+                    "quote": "A distant planet is under attack.",
+                },
+            ],
+        },
+        candidate,
+        context,
+    )
 
 
 def test_local_plot_index_does_not_make_an_unhelpful_tool_chat_call():
@@ -1420,14 +2182,21 @@ def test_local_plot_index_does_not_make_an_unhelpful_tool_chat_call():
         "secret agency": [_movie(10)],
         "supernatural anomalies": [],
     })
-    llm = FakeLLM([_final_response(10)])
+    llm = FakeLLM([_final_response(
+        10,
+        evidence=[{
+            "criterion": "secret agency",
+            "quote": "secret agency",
+        }],
+    )])
+    context = _context(required_criteria=["secret agency"])
     agent = RecommendationAgent(
         catalog_tool=catalog,
         llm=llm,
         synopsis_tool=IndexedSynopsisTool({10: synopsis}),
     )
 
-    result = agent.run(_context())
+    result = agent.run(context)
 
     assert "Catalog Movie 10" in result
     assert llm.messages == []
@@ -1442,6 +2211,56 @@ def test_candidate_prompt_caps_long_plot_sections():
 
     assert len(record["plot_summary"]) == 1203
     assert record["plot_summary"].endswith("...")
+
+
+def test_candidate_prompts_preserve_external_review_evidence():
+    review_evidence = {
+        "source": "TMDb user reviews",
+        "total_review_count": 12,
+        "sampled_review_count": 1,
+        "reviews": [{
+            "excerpt": "The ensemble cast is terrific.",
+            "url": "https://www.themoviedb.org/review/review-1",
+            "rating": 8.0,
+        }],
+    }
+
+    record = RecommendationAgent._candidate_prompt_record({
+        "movieId": 1,
+        "review_evidence": review_evidence,
+    })
+    final_record = RecommendationAgent._final_candidate_prompt_record({
+        "movieId": 1,
+        "review_evidence": review_evidence,
+    })
+
+    assert record["review_evidence"] == review_evidence
+    assert final_record["review_evidence"] == review_evidence
+
+
+def test_candidate_diagnostics_hide_review_text_and_keep_coverage_counts():
+    candidate = {
+        "movieId": 1,
+        "review_evidence": {
+            "source": "TMDb user reviews",
+            "total_review_count": 12,
+            "sampled_review_count": 1,
+            "reviews": [{
+                "excerpt": "This quote should not appear in diagnostics.",
+                "url": "https://www.themoviedb.org/review/review-1",
+            }],
+        },
+    }
+
+    record = RecommendationAgent._diagnostic_candidate_record(candidate)
+
+    assert "review_evidence" not in record
+    assert record["review_evidence_summary"] == {
+        "source": "TMDb user reviews",
+        "total_review_count": 12,
+        "sampled_review_count": 1,
+    }
+    assert "excerpt" not in str(record)
 
 
 def test_final_prompt_stays_compact_and_preserves_request_and_taste():
@@ -1479,7 +2298,7 @@ def test_final_prompt_stays_compact_and_preserves_request_and_taste():
             "retrieval_score": movie_id / 10,
             "request_relevance_score": movie_id / 1000,
             "semantic_rank": movie_id - 9,
-            "personalized_rank_score": movie_id / 100,
+            "personalized_rank": 18 - movie_id,
         }
         for movie_id in range(10, 18)
     }
@@ -1514,8 +2333,8 @@ def test_final_prompt_stays_compact_and_preserves_request_and_taste():
     ] == 0.017
     assert payload["validated_catalog_candidates"][0]["semantic_rank"] == 8
     assert payload["validated_catalog_candidates"][0][
-        "personalized_rank_score"
-    ] == 0.17
+        "personalized_rank"
+    ] == 1
 
 
 def test_narrative_requests_stop_when_no_verified_synopsis_exists():
@@ -1689,7 +2508,7 @@ def test_watched_semantic_candidates_cannot_reenter_through_tag_search():
     )
 
     selected = agent._select_balanced_candidates(
-        [("cozy", [watched_movie, unseen_movie])],
+        [("secret agency", [watched_movie, unseen_movie])],
         context,
         seed_candidates=[watched_movie],
     )

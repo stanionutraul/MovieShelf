@@ -67,9 +67,11 @@ def test_catalog_merges_external_imdb_ids_by_movie_id(tmp_path):
     links = pd.DataFrame({
         "movieId": [1, 2, 3],
         "imdbId": pd.Series(["0012345", "tt0000002", pd.NA], dtype="string"),
+        "tmdbId": pd.Series(["123", "456", pd.NA], dtype="string"),
     })
     tool = _catalog_tool(tmp_path, links=links)
 
     results = tool.search_movies("Both")
 
     assert results[0]["imdbId"] == "0012345"
+    assert results[0]["tmdbId"] == "123"

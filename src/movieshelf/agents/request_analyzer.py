@@ -2,7 +2,7 @@
 import re
 
 from movieshelf.llm import MovieShelfLLM
-from movieshelf.schemas.movie_request import MovieRequest
+from movieshelf.schemas.movie_request import ExampleInterpretation, MovieRequest
 
 
 class MovieRequestAnalyzer:
@@ -37,9 +37,30 @@ Populate narrative_mechanisms when relevant.
 
 3. REQUIREMENTS AND PREFERENCES
 - required_criteria: explicit mandatory conditions.
-- preferred_criteria: desirable but non-mandatory qualities.
+- preferred_criteria: positive qualities the user likes or prefers. Traits
+  listed under "what I liked about X" are preferences, not requirements.
+- avoid_criteria: negative qualities the user explicitly disliked or wants
+  to avoid. These are soft preferences, not hard content-safety guarantees.
 - non_constraints: qualities or themes the user explicitly says are not
   necessary. Do not turn these into preferences, requirements, or exclusions.
+- A quality can be both a non_constraint and a preference: "It doesn't need
+  to be romance, but romance is preferred" means romance belongs in both
+  non_constraints and preferred_criteria, not required_criteria.
+- If the user contrasts a liked example with a disliked one, record each
+  example with its sentiment and use only the described qualities as
+  preferences or avoid_criteria. Do not copy every trait of an example.
+- Include every explicitly named example that has clear positive or
+  negative sentiment, even when it has no relevant narrative mechanism;
+  leave relevant_mechanisms empty when none is stated.
+- Preserve distinct negative qualities from a disliked example in
+  avoid_criteria. Do not convert a criticism of one example into a
+  viewing_experience level for all recommendations.
+- Keep required_criteria limited to actual must-have conditions and the
+  central premise of the request. Do not promote a list of likes to
+  requirements.
+- narrative_mechanisms are plot structures such as foreshadowing, revelation,
+  or recontextualization; do not put mood, scenery, character traits, or
+  general themes there.
 - For example, "It doesn't have to be romantic or holiday-themed" means
   neither romance nor holiday themes are required; it does not mean to
   prefer or exclude them.
@@ -47,6 +68,11 @@ Populate narrative_mechanisms when relevant.
 - Set requires_plot_evidence only when matching requires verified facts
   about plot, characters, or narrative events. Mood, genre, style, viewing
   situation, and general emotional effect do not require plot evidence.
+- Set requires_review_evidence when matching a central or required
+  subjective quality depends on audience opinions that catalog metadata
+  cannot verify, such as acting quality, ensemble performances, chemistry,
+  humor, or emotional impact. Do not set it merely because the user has
+  general preferences. This is independent of requires_plot_evidence.
 - Every criterion must be supported by words or a clear synonym in the
   user's request. Do not infer viewing conditions, runtime, effort level,
   or story preferences from time of day or personal circumstances.
@@ -71,6 +97,9 @@ Populate narrative_mechanisms when relevant.
   when explicitly supported. Do not infer it from atmosphere or tone.
 - viewing_experience.pacing: slow, moderate, or fast, only when explicitly
   supported.
+- Negative descriptions of a disliked example (for example "exhausting")
+  do not imply the user wants low effort or a different pacing in every
+  recommendation.
 - Keep atmosphere, tone, mental effort, emotional intensity, and pacing
   separate. Do not infer one from another.
 - Do not infer low mental effort merely because a movie is described as
@@ -111,6 +140,13 @@ foreshadowing, hidden information, or recontextualization.
 Do not automatically infer that the user wants horror,
 science fiction, mystery, or immediately recognizable twists.
 
+When a user says a side or supporting character "steals the show,"
+"steals the whole thing," or makes them stop caring about the main
+character, interpret this as a memorable supporting character or
+performance that overshadows the protagonist. This is not a request for
+a plot twist, recontextualization, or hidden information. Do not infer
+mood, emotional intensity, mental effort, or pacing from this wording.
+
 GENRE FILTERS:
 - Populate genres_include only when the user explicitly asks for a genre.
 - Populate genres_exclude only when the user explicitly rejects a genre.
@@ -125,6 +161,21 @@ CONTENT AVOIDANCES:
 - Do not treat soft wording such as "not necessarily looking for cheap gore
   or jump scares just for the sake of it" as an absolute exclusion.
 """
+
+    SIDE_CHARACTER_SPOTLIGHT_PATTERN = re.compile(
+        r"\bsteals?\s+(?:the\s+)?(?:whole\s+thing|show|scene)\b|"
+        r"\bstop\s+caring\s+about\s+(?:the\s+)?"
+        r"(?:main|lead)\s+(?:guy|character|protagonist)\b|"
+        r"\bscene[- ]stealing\b|"
+        r"\bsteals?\s+the\s+spotlight\b",
+        re.IGNORECASE,
+    )
+    PLOT_EVIDENCE_PATTERN = re.compile(
+        r"\b(?:plot|storyline|protagonist|antagonist|"
+        r"sidekick|imaginary friend|character arc|"
+        r"visible or audible|invisible|hologram)\b",
+        re.IGNORECASE,
+    )
 
     GENRE_ALIASES = {
         "Action": ("action",),
@@ -180,7 +231,16 @@ CONTENT AVOIDANCES:
     )
     NON_CONSTRAINT_FILLER_WORDS = {
         "a", "an", "and", "any", "be", "genre", "genres", "kind",
-        "of", "or", "particular", "specific", "theme", "themes", "type",
+        "of", "or", "particular", "specifically", "specific", "theme",
+        "themes", "type",
+    }
+    VIEWING_QUALITY_SYNONYMS = {
+        "cozy": {"warm", "comforting"},
+        "comforting": {"cozy", "warm"},
+        "warm": {"cozy", "comforting"},
+        "lighthearted": {"feel-good", "uplifting"},
+        "feel-good": {"lighthearted", "uplifting"},
+        "uplifting": {"feel-good", "lighthearted"},
     }
     CONTENT_AVOIDANCE_ALIASES = {
         "gore": re.compile(
@@ -242,15 +302,47 @@ CONTENT AVOIDANCES:
             for criterion_term in criterion_terms
         )
 
+    @staticmethod
+    def _is_spotlight_criterion(criterion: str) -> bool:
+        supporting_character = re.search(
+            r"\b(?:side|supporting)\s+characters?\b",
+            criterion,
+            re.IGNORECASE,
+        )
+        main_character_focus = re.search(
+            r"\b(?:main|lead)\s+(?:character|protagonist)\s+focus\b",
+            criterion,
+            re.IGNORECASE,
+        )
+        return bool(
+            main_character_focus
+            or (
+                supporting_character
+                and re.search(
+                    r"\b(?:overshadow\w*|outshin\w*|steal\w*|"
+                    r"impact|dominat\w*|alter\w* the narrative|"
+                    r"memorable|standout|performance)\b",
+                    criterion,
+                    re.IGNORECASE,
+                )
+            )
+        )
+
     @classmethod
     def _non_constraints(cls, user_request: str) -> list[str]:
         phrases = []
         seen = set()
         for pattern in cls.NON_CONSTRAINT_PATTERNS:
             for match in pattern.finditer(user_request):
+                non_constraint_text = re.split(
+                    r"\b(?:but|however|although|except)\b",
+                    match.group(1),
+                    maxsplit=1,
+                    flags=re.IGNORECASE,
+                )[0]
                 for phrase in re.split(
                     r",|\bor\b|\band\b",
-                    match.group(1),
+                    non_constraint_text,
                     flags=re.IGNORECASE,
                 ):
                     cleaned = " ".join(
@@ -267,6 +359,127 @@ CONTENT AVOIDANCES:
                         phrases.append(cleaned)
                         seen.add(normalized)
         return phrases
+
+    @classmethod
+    def _explicit_optional_preferences(cls, user_request: str) -> list[str]:
+        phrases = []
+        seen = set()
+        pattern = re.compile(
+            r"\b(?:doesn['’]?t|does not|do not|don['’]?t)\s+"
+            r"(?:need|have) to be\s+"
+            r"(?P<qualities>[^.!?;\n]+?)\s*,?\s*but\s+"
+            r"(?:(?:those|they)\s+are|(?:that|it)\s+is)\s+preferred\b",
+            re.IGNORECASE,
+        )
+        for match in pattern.finditer(user_request):
+            for phrase in re.split(
+                r",|\bor\b|\band\b",
+                match.group("qualities"),
+                flags=re.IGNORECASE,
+            ):
+                cleaned = " ".join(
+                    word
+                    for word in re.findall(r"[A-Za-z0-9'-]+", phrase)
+                    if word.casefold()
+                    not in cls.NON_CONSTRAINT_FILLER_WORDS
+                ).strip()
+                normalized = cleaned.casefold()
+                if cleaned and normalized not in seen:
+                    phrases.append(cleaned)
+                    seen.add(normalized)
+        return phrases
+
+    @staticmethod
+    def _explicit_liked_quality_sections(user_request: str) -> list[str]:
+        patterns = (
+            re.compile(
+                r"\bwhat i (?:really )?(?:liked|loved|enjoyed|appreciated)"
+                r"(?:\s+about\s+[^:\n]+)?\s*:\s*"
+                r"(?P<qualities>[^.!?\n]+)",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"\bi\s+(?:really\s+)?(?:liked|loved|enjoyed|appreciated)"
+                r"\s+(?P<qualities>[^.!?\n]+)",
+                re.IGNORECASE,
+            ),
+        )
+        return [
+            match.group("qualities")
+            for pattern in patterns
+            for match in pattern.finditer(user_request)
+        ]
+
+    @staticmethod
+    def _criterion_matches_preferences(
+        criterion: str,
+        preferences: list[str],
+    ) -> bool:
+        criterion_terms = {
+            term
+            for term in re.findall(r"[a-z0-9]+", criterion.casefold())
+            if len(term) >= 4
+        }
+        preference_terms = {
+            term
+            for phrase in preferences
+            for term in re.findall(r"[a-z0-9]+", phrase.casefold())
+            if len(term) >= 4
+        }
+        return bool(criterion_terms & preference_terms)
+
+    @staticmethod
+    def _quoted_examples_with_sentiment(
+        user_request: str,
+    ) -> list[ExampleInterpretation]:
+        examples = []
+        seen_titles = set()
+        sentiment_patterns = {
+            "liked": re.compile(
+                r"\b(?:like|liked|love|loved|enjoy|enjoyed|adore|adored)\b",
+                re.IGNORECASE,
+            ),
+            "disliked": re.compile(
+                r"\b(?:hate|hated|dislike|disliked|loathe|loathed|"
+                r"can't stand|cannot stand|not a fan of|"
+                r"(?:do not|don't|did not|didn't|never)\s+like)\b",
+                re.IGNORECASE,
+            ),
+        }
+        quoted_title_pattern = re.compile(
+            r"""(?<![A-Za-z0-9])(?P<quote>['"])(?P<title>.+?)"""
+            r"""(?P=quote)(?![A-Za-z0-9])"""
+        )
+        for match in quoted_title_pattern.finditer(user_request):
+            title = match.group("title").strip()
+            normalized_title = title.casefold()
+            if normalized_title in seen_titles:
+                continue
+            prefix = user_request[max(0, match.start() - 100):match.start()]
+            sentiments = [
+                (found.end(), sentiment)
+                for sentiment, pattern in sentiment_patterns.items()
+                for found in pattern.finditer(prefix)
+            ]
+            if not sentiments:
+                continue
+            sentiment = max(
+                sentiments,
+                key=lambda item: (
+                    item[0],
+                    item[1] == "disliked",
+                ),
+            )[1]
+            examples.append(ExampleInterpretation(
+                movie_title=title,
+                sentiment=sentiment,
+                explanation=(
+                    "The user explicitly describes this as a "
+                    f"{sentiment} example."
+                ),
+            ))
+            seen_titles.add(normalized_title)
+        return examples
 
     @classmethod
     def _criterion_conflicts_with_non_constraint(
@@ -319,6 +532,84 @@ CONTENT AVOIDANCES:
                 if cls.OPTIONAL_PREFERENCE_PATTERN.search(clause_prefix):
                     return True
         return False
+
+    @staticmethod
+    def _viewing_level_is_explicit(
+        field: str,
+        value: str,
+        user_request: str,
+    ) -> bool:
+        normalized = value.casefold()
+        text = user_request.casefold()
+        level_pattern = rf"\b{re.escape(normalized)}\s+"
+
+        if field == "mental_effort":
+            return bool(
+                re.search(
+                    level_pattern
+                    + r"(?:mental\s+)?(?:effort|energy|thinking)\b",
+                    text,
+                )
+                or (
+                    normalized == "low"
+                    and re.search(
+                        r"\b(?:switch my brain off|"
+                        r"doesn't require (?:too much|much) "
+                        r"(?:mental )?(?:energy|thought|effort)|"
+                        r"easy[- ]to[- ]watch|not too demanding)\b",
+                        text,
+                    )
+                )
+            )
+        if field == "emotional_intensity":
+            return bool(
+                re.search(
+                    level_pattern
+                    + r"(?:emotional\s+)?intensity\b|"
+                    r"\b(?:emotionally\s+)?"
+                    + re.escape(normalized)
+                    + r"\s+(?:emotional|intense)\b",
+                    text,
+                )
+                or (
+                    normalized == "low"
+                    and re.search(
+                        r"\bnot too (?:emotionally )?"
+                        r"(?:intense|emotional)\b",
+                        text,
+                    )
+                )
+            )
+        if field == "pacing":
+            return bool(
+                re.search(
+                    level_pattern + r"(?:film\s+)?(?:pace|pacing)\b|"
+                    r"\b" + re.escape(normalized) + r"[- ]paced\b",
+                    text,
+                )
+                or (
+                    normalized == "slow"
+                    and re.search(r"\bslow[- ]burn\b", text)
+                )
+            )
+        return False
+
+    @classmethod
+    def _viewing_quality_is_supported(
+        cls,
+        quality: str,
+        user_request: str,
+    ) -> bool:
+        return cls._criterion_is_supported(
+            quality,
+            user_request,
+        ) or any(
+            cls._criterion_is_supported(synonym, user_request)
+            for synonym in cls.VIEWING_QUALITY_SYNONYMS.get(
+                quality.casefold(),
+                set(),
+            )
+        )
 
     def __init__(self, llm: MovieShelfLLM | None = None):
         self.llm = llm or MovieShelfLLM()
@@ -486,27 +777,107 @@ CONTENT AVOIDANCES:
         )
 
         movie_request = MovieRequest.model_validate(result)
-        non_constraints = self._non_constraints(user_request)
-        movie_request.non_constraints = non_constraints
-        movie_request.required_criteria = [
-            criterion
-            for criterion in movie_request.required_criteria
-            if self._criterion_is_supported(criterion, user_request)
-            and not self._criterion_is_optional(criterion, user_request)
-            and not self._criterion_conflicts_with_non_constraint(
-                criterion,
-                non_constraints,
+        quoted_examples = self._quoted_examples_with_sentiment(user_request)
+        examples_by_title = {
+            example.movie_title.casefold(): example
+            for example in quoted_examples
+        }
+        for example in movie_request.examples_interpretation:
+            explicit_example = examples_by_title.get(
+                example.movie_title.casefold()
             )
-        ]
+            if explicit_example and example.sentiment == "neutral":
+                example.sentiment = explicit_example.sentiment
+        existing_example_titles = {
+            example.movie_title.casefold()
+            for example in movie_request.examples_interpretation
+        }
+        movie_request.examples_interpretation.extend(
+            example
+            for example in quoted_examples
+            if example.movie_title.casefold() not in existing_example_titles
+        )
+        non_constraints = self._non_constraints(user_request)
+        explicit_optional_preferences = (
+            self._explicit_optional_preferences(user_request)
+        )
+        explicit_liked_quality_sections = (
+            self._explicit_liked_quality_sections(user_request)
+        )
+        movie_request.non_constraints = non_constraints
+        retained_required_criteria = []
+        preferences_from_required = []
+        for criterion in movie_request.required_criteria:
+            if (
+                not self._criterion_is_supported(criterion, user_request)
+                or self._criterion_is_optional(criterion, user_request)
+                or self._criterion_conflicts_with_non_constraint(
+                    criterion,
+                    non_constraints,
+                )
+            ):
+                continue
+            if any(
+                self._criterion_matches_preferences(criterion, [section])
+                for section in explicit_liked_quality_sections
+            ):
+                preferences_from_required.append(criterion)
+            else:
+                retained_required_criteria.append(criterion)
+        movie_request.required_criteria = retained_required_criteria
         movie_request.preferred_criteria = [
             criterion
             for criterion in movie_request.preferred_criteria
             if self._criterion_is_supported(criterion, user_request)
+            and (
+                not self._criterion_conflicts_with_non_constraint(
+                    criterion,
+                    non_constraints,
+                )
+                or self._criterion_matches_preferences(
+                    criterion,
+                    explicit_optional_preferences,
+                )
+            )
+        ]
+        for preference in explicit_optional_preferences:
+            if preference not in movie_request.preferred_criteria:
+                movie_request.preferred_criteria.append(preference)
+        for preference in preferences_from_required:
+            if preference not in movie_request.preferred_criteria:
+                movie_request.preferred_criteria.append(preference)
+        movie_request.avoid_criteria = [
+            criterion
+            for criterion in movie_request.avoid_criteria
+            if self._criterion_is_supported(criterion, user_request)
             and not self._criterion_conflicts_with_non_constraint(
                 criterion,
                 non_constraints,
             )
         ]
+        experience = movie_request.viewing_experience
+        experience.atmosphere = [
+            item
+            for item in experience.atmosphere
+            if self._viewing_quality_is_supported(item, user_request)
+        ]
+        experience.tone = [
+            item
+            for item in experience.tone
+            if self._viewing_quality_is_supported(item, user_request)
+        ]
+        for field in (
+            "mental_effort",
+            "emotional_intensity",
+            "pacing",
+        ):
+            value = getattr(experience, field)
+            if value and not self._viewing_level_is_explicit(
+                field,
+                value,
+                user_request,
+            ):
+                setattr(experience, field, None)
         (
             movie_request.release_year_from,
             movie_request.release_year_to,
@@ -547,5 +918,60 @@ CONTENT AVOIDANCES:
                 for example in movie_request.examples_interpretation
                 if example.movie_title.casefold() in user_request.casefold()
             ]
+
+        if self.SIDE_CHARACTER_SPOTLIGHT_PATTERN.search(user_request):
+            movie_request.intent_summary = (
+                "Find movies where a memorable supporting character or "
+                "performance draws attention away from the protagonist."
+            )
+            retained_required_criteria = [
+                criterion
+                for criterion in movie_request.required_criteria
+                if not self._is_spotlight_criterion(criterion)
+            ]
+            has_additional_required_criteria = bool(
+                retained_required_criteria
+            )
+            movie_request.required_criteria = retained_required_criteria
+            movie_request.preferred_criteria = [
+                criterion
+                for criterion in movie_request.preferred_criteria
+                if not self._is_spotlight_criterion(criterion)
+            ]
+            movie_request.avoid_criteria = [
+                criterion
+                for criterion in movie_request.avoid_criteria
+                if not self._is_spotlight_criterion(criterion)
+            ]
+            spotlight_criterion = (
+                "A memorable supporting character or performance that "
+                "overshadows the protagonist."
+            )
+            if spotlight_criterion not in movie_request.required_criteria:
+                movie_request.required_criteria.append(spotlight_criterion)
+            movie_request.narrative_mechanisms = [
+                mechanism
+                for mechanism in movie_request.narrative_mechanisms
+                if self._criterion_is_supported(mechanism, user_request)
+            ]
+            if (
+                not movie_request.narrative_mechanisms
+                and not has_additional_required_criteria
+                and not movie_request.avoid_criteria
+                and not any(
+                    example.relevant_mechanisms
+                    for example in movie_request.examples_interpretation
+                )
+            ):
+                movie_request.requires_plot_evidence = False
+
+        elif self.PLOT_EVIDENCE_PATTERN.search(
+            " ".join([
+                user_request,
+                *movie_request.required_criteria,
+                *movie_request.preferred_criteria,
+            ])
+        ):
+            movie_request.requires_plot_evidence = True
 
         return movie_request

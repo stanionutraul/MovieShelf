@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import os
 import tempfile
 import zipfile
 from pathlib import Path
@@ -16,6 +17,7 @@ from movieshelf.letterboxd import (
 )
 from movieshelf.semantic_search import SemanticMovieSearchEngine
 from movieshelf.tools.movie_catalog_tool import MovieCatalogTool
+from movieshelf.tools.tmdb_review_tool import TmdbReviewTool
 from movieshelf.tools.wikipedia_plot_index import WikipediaPlotStore
 
 
@@ -59,6 +61,11 @@ def load_application_services() -> tuple[
         catalog_tool=catalog,
         synopsis_tool=plot_store,
         search_engine=search_engine,
+        review_tool=(
+            TmdbReviewTool(os.environ["TMDB_ACCESS_TOKEN"])
+            if os.environ.get("TMDB_ACCESS_TOKEN")
+            else None
+        ),
     )
     return catalog, context_builder, recommendation_agent
 
@@ -294,6 +301,21 @@ def main() -> None:
     recommendation_agent.collect_diagnostics = True
 
     _render_profile_sidebar(catalog)
+    if recommendation_agent.review_tool is not None:
+        st.sidebar.caption(
+            "This product uses the TMDB API but is not endorsed or certified "
+            "by TMDB."
+        )
+        st.sidebar.markdown(
+            "[TMDb](https://www.themoviedb.org) · "
+            "[logo and attribution requirements]"
+            "(https://www.themoviedb.org/about/logos-attribution)"
+        )
+    else:
+        st.sidebar.info(
+            "TMDb review evidence is disabled. Configure TMDB_ACCESS_TOKEN "
+            "to enable it."
+        )
     _render_header()
 
     minimum_year, maximum_year = _catalog_year_range(catalog)
