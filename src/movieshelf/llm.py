@@ -14,7 +14,7 @@ class MovieShelfLLM:
         self.client = Client(host=host)
 
         self.options = {
-            "num_ctx": 4096,
+            "num_ctx": 8192,
             "num_predict": 512,
         }
 

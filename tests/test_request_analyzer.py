@@ -72,7 +72,7 @@ def test_subjective_required_quality_can_require_review_evidence():
     llm = FakeLLM(_result(
         intent_summary="Exceptional ensemble acting.",
         required_criteria=["every actor gives an amazing performance"],
-        requires_review_evidence=True,
+        requires_review_evidence=False,
     ))
     analyzer = MovieRequestAnalyzer(llm=llm)
 
@@ -82,8 +82,56 @@ def test_subjective_required_quality_can_require_review_evidence():
     )
 
     assert request.requires_review_evidence is True
+    assert request.review_criteria == [
+        "every actor gives an amazing performance",
+    ]
     assert "requires_review_evidence" in llm.prompt
     assert "ensemble performances" in llm.prompt
+
+
+def test_cast_diversity_alone_does_not_require_review_evidence():
+    analyzer = MovieRequestAnalyzer(llm=FakeLLM(_result(
+        intent_summary="Romance movies with diverse casts.",
+        preferred_criteria=["casts that aren't exclusively white"],
+        requires_review_evidence=False,
+    )))
+
+    request = analyzer.analyze(
+        "I'd love romance suggestions with casts that aren't exclusively white."
+    )
+
+    assert request.requires_review_evidence is False
+
+
+def test_comforting_mood_does_not_require_audience_review_evidence():
+    analyzer = MovieRequestAnalyzer(llm=FakeLLM(_result(
+        intent_summary="A cozy, comforting film.",
+        required_criteria=["cozy atmosphere", "comforting emotional effect"],
+        preferred_criteria=["lighthearted tone"],
+        requires_review_evidence=True,
+    )))
+
+    request = analyzer.analyze(
+        "I want a cozy, comforting movie that feels like a warm hug."
+    )
+
+    assert request.requires_review_evidence is False
+    assert request.review_criteria == []
+
+
+def test_subtle_romance_request_can_require_review_evidence():
+    analyzer = MovieRequestAnalyzer(llm=FakeLLM(_result(
+        intent_summary="A subtle romance.",
+        preferred_criteria=["subtle romance"],
+        requires_review_evidence=False,
+    )))
+
+    request = analyzer.analyze(
+        "I'm looking for a subtle romance rather than anything gimmicky."
+    )
+
+    assert request.requires_review_evidence is True
+    assert request.review_criteria == ["subtle romance"]
 
 
 def test_all_genre_mode_requires_explicit_all_language():
@@ -582,5 +630,36 @@ def test_narrative_depth_preference_does_not_require_plot_evidence():
     request = analyzer.analyze(
         "I want a subtle romance with narrative depth."
     )
+
+    assert request.requires_plot_evidence is False
+
+
+def test_explicit_crime_avoidance_requires_verified_plot_evidence():
+    analyzer = MovieRequestAnalyzer(FakeLLM(_result(
+        intent_summary="True crime stories without sexual crimes.",
+        required_criteria=[
+            "true crime interest",
+            "avoidance of sexual crimes",
+            "avoidance of random killings",
+        ],
+        requires_plot_evidence=False,
+    )))
+
+    request = analyzer.analyze(
+        "I want true crime. Sexual crimes creep me out, and I want to "
+        "avoid stories about a stranger randomly killing someone."
+    )
+
+    assert request.requires_plot_evidence is True
+
+
+def test_crime_genre_request_alone_does_not_require_plot_evidence():
+    analyzer = MovieRequestAnalyzer(FakeLLM(_result(
+        intent_summary="A crime movie.",
+        genres_include=["Crime"],
+        requires_plot_evidence=False,
+    )))
+
+    request = analyzer.analyze("Recommend a crime movie.")
 
     assert request.requires_plot_evidence is False

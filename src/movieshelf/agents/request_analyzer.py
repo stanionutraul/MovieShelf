@@ -8,6 +8,16 @@ from movieshelf.schemas.movie_request import ExampleInterpretation, MovieRequest
 class MovieRequestAnalyzer:
     """Analyzes natural-language movie requests."""
 
+    REVIEW_QUALITY_PATTERN = re.compile(
+        r"\b(?:acting|acted|acting performance|performances?|"
+        r"chemistry|funny|humou?r|hilarious|moving|heartbreaking|"
+        r"emotionally powerful|scary|frightening|suspenseful|"
+        r"well[- ]written|engaging|compelling|subtle|understated|"
+        r"nuanced|gimmicky|cinematograph\w*|"
+        r"visuals?|soundtrack|film score)\b",
+        re.IGNORECASE,
+    )
+
     SYSTEM_PROMPT = """
 You are MovieShelf's movie request analysis engine.
 
@@ -68,11 +78,20 @@ Populate narrative_mechanisms when relevant.
 - Set requires_plot_evidence only when matching requires verified facts
   about plot, characters, or narrative events. Mood, genre, style, viewing
   situation, and general emotional effect do not require plot evidence.
+  Explicit requests to include or avoid depicted events such as murder,
+  sexual crimes, assault, or violence do require verified plot evidence.
 - Set requires_review_evidence when matching a central or required
   subjective quality depends on audience opinions that catalog metadata
   cannot verify, such as acting quality, ensemble performances, chemistry,
-  humor, or emotional impact. Do not set it merely because the user has
-  general preferences. This is independent of requires_plot_evidence.
+  humor, cinematography, soundtrack, or emotional impact. General mood,
+  atmosphere, and viewing-experience preferences can use catalog signals and
+  do not alone require review evidence. Do not set it merely because the user
+  has general preferences. This is independent of requires_plot_evidence.
+- Put only those subjective quality criteria in review_criteria, using the
+  same wording as required_criteria or preferred_criteria. Do not include
+  ordinary plot, genre, cast-demographic, availability, or user-context
+  criteria in review_criteria. Set requires_review_evidence true exactly
+  when review_criteria is non-empty.
 - Every criterion must be supported by words or a clear synonym in the
   user's request. Do not infer viewing conditions, runtime, effort level,
   or story preferences from time of day or personal circumstances.
@@ -173,7 +192,9 @@ CONTENT AVOIDANCES:
     PLOT_EVIDENCE_PATTERN = re.compile(
         r"\b(?:plot|storyline|protagonist|antagonist|"
         r"sidekick|imaginary friend|character arc|"
-        r"visible or audible|invisible|hologram)\b",
+        r"visible or audible|invisible|hologram|"
+        r"murder\w*|kill\w*|sexual crimes?|sexual assault|"
+        r"assault\w*|violence|violent)\b",
         re.IGNORECASE,
     )
 
@@ -777,6 +798,21 @@ CONTENT AVOIDANCES:
         )
 
         movie_request = MovieRequest.model_validate(result)
+        subjective_criteria = [
+            criterion
+            for criterion in (
+                *movie_request.required_criteria,
+                *movie_request.preferred_criteria,
+            )
+            if self.REVIEW_QUALITY_PATTERN.search(criterion)
+        ]
+        movie_request.review_criteria = list(dict.fromkeys(
+            subjective_criteria
+        ))
+        movie_request.requires_review_evidence = bool(
+            movie_request.review_criteria
+        )
+
         quoted_examples = self._quoted_examples_with_sentiment(user_request)
         examples_by_title = {
             example.movie_title.casefold(): example

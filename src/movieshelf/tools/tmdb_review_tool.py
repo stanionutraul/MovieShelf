@@ -26,7 +26,7 @@ class TmdbReviewTool:
         "MovieShelf/0.1 "
         "(https://github.com/stanionutraul/MovieShelf)"
     )
-    MAX_REVIEWS_PER_MOVIE = 3
+    MAX_REVIEWS_PER_MOVIE = 10
     MAX_REVIEW_CHARACTERS = 400
 
     def __init__(self, access_token: str, timeout: float = 10.0):
@@ -104,6 +104,12 @@ class TmdbReviewTool:
             ) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except HTTPError as error:
+            if error.code == 404:
+                logger.info(
+                    "TMDb has no review resource for movie ID %s.",
+                    tmdb_id,
+                )
+                return None
             logger.exception("TMDb review request failed with HTTP %s.", error.code)
             raise TmdbReviewError(
                 f"TMDb review request failed with HTTP {error.code}."

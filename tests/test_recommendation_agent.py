@@ -574,6 +574,48 @@ def test_catalog_quality_softly_breaks_equal_relevance_ties():
     assert [candidate["movieId"] for candidate in ranked] == [2, 1]
 
 
+def test_hybrid_ranker_exposes_request_taste_quality_and_fusion_scores():
+    taste = UserTasteContext(
+        tag_rating_summary=[
+            {
+                "tag": "warm",
+                "average_rating": 4.8,
+                "rated_movie_count": 5,
+            },
+        ],
+    )
+    candidate = {
+        **_movie(1, rating_count=2_000),
+        "weighted_rating": 4.2,
+        "request_relevance_score": 0.81,
+    }
+    catalog = FakeCatalogTool(catalog_tags=pd.DataFrame([
+        {"movieId": 1, "tag": "warm", "tag_count": 3},
+    ]))
+    agent = RecommendationAgent(catalog_tool=catalog, llm=FakeLLM([]))
+
+    ranked = agent._personalize_candidates([candidate], taste)
+
+    components = ranked[0]["ranking_components"]
+    assert components["request_relevance"] == {
+        "score": 0.81,
+        "rank": 1,
+    }
+    assert components["letterboxd_taste"] == {
+        "score": 4.8,
+        "rank": 1,
+    }
+    assert components["catalog_quality"] == {
+        "weighted_rating": 4.2,
+        "rating_count": 2_000,
+        "rank": 1,
+    }
+    assert ranked[0]["hybrid_personalization_score"] == round(
+        1 / 61 + 1 / 61,
+        6,
+    )
+
+
 def test_weak_low_confidence_rating_cannot_be_promoted_by_taste_alone():
     taste = UserTasteContext(
         tag_rating_summary=[
@@ -1059,10 +1101,8 @@ def test_multiple_tag_searches_prioritize_cross_query_matches():
     assert catalog.tag_query_limits == [
         agent.INITIAL_CANDIDATE_LIMIT * agent.TAG_SEARCH_RESULT_MULTIPLIER,
     ] * 2
-    assert [candidate["movieId"] for candidate in candidates] == [
-        50, 1, 2, 3, 4, 5, 6, 7,
-    ]
-    assert len(candidates) == agent.INITIAL_CANDIDATE_LIMIT
+    assert [candidate["movieId"] for candidate in candidates] == [50]
+    assert candidates[0]["required_criteria_coverage"]["score"] == 1.0
 
 
 def test_multi_concept_match_beats_a_single_weak_tag_match():
@@ -1204,13 +1244,13 @@ def test_catalog_search_preserves_relations_between_request_concepts():
     assert "hologram or imaginary" in query
 
 
-def test_required_tag_search_does_not_use_incidental_single_word_matches():
+def test_required_christmas_search_can_retrieve_explicit_match():
     christmas_movie = _movie(
         1,
         title="Christmas Film (2020)",
         genres="Comedy|Romance",
     )
-    catalog = FakeCatalogTool({"Christmas": [christmas_movie]})
+    catalog = FakeCatalogTool({"christmas": [christmas_movie]})
     agent = RecommendationAgent(catalog_tool=catalog, llm=FakeLLM([]))
     context = RecommendationContext(movie_request=MovieRequest(
         intent_summary="Find a cozy Christmas movie.",
@@ -1219,16 +1259,8 @@ def test_required_tag_search_does_not_use_incidental_single_word_matches():
 
     candidates = agent._initial_retrieval(context)
 
-    assert catalog.tag_queries == [
-        "cozy Christmas",
-        "warm",
-        "heartwarming",
-        "feel-good",
-        "feel good",
-        "lighthearted",
-        "comforting",
-    ]
-    assert candidates == []
+    assert "christmas" in catalog.tag_queries
+    assert [candidate["movieId"] for candidate in candidates] == [1]
 
 
 def test_required_tag_match_outranks_a_soft_preference_tag_match():
@@ -1263,10 +1295,159 @@ def test_required_tag_match_outranks_a_soft_preference_tag_match():
         seed_candidates=[feel_good_movie],
     )
 
-    assert candidates[0]["movieId"] == 1
-    assert (
-        candidates[0]["request_relevance_score"]
-        > candidates[1]["request_relevance_score"]
+    assert [candidate["movieId"] for candidate in candidates] == [1]
+    assert candidates[0]["required_criteria_coverage"]["score"] == 1.0
+
+
+def test_all_supported_required_criteria_are_covered_before_final_ranking():
+    context = RecommendationContext(movie_request=MovieRequest(
+        intent_summary="A cozy Christmas movie.",
+        required_criteria=["cozy atmosphere", "Christmas setting"],
+    ))
+    candidates = [
+        {
+            **_movie(1),
+            "matched_queries": ["warm"],
+        },
+        {
+            **_movie(2),
+            "matched_queries": ["warm", "Christmas"],
+        },
+    ]
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+
+    eligible = agent._prioritize_complete_required_criteria(
+        candidates,
+        context,
+    )
+
+    assert [candidate["movieId"] for candidate in eligible] == [2]
+    assert eligible[0]["required_criteria_coverage"] == {
+        "matched": {
+            "cozy atmosphere": "warm",
+            "Christmas setting": "Christmas",
+        },
+        "missing": [],
+        "score": 1.0,
+    }
+
+
+def test_compound_required_criteria_need_evidence_for_each_concept():
+    context = RecommendationContext(movie_request=MovieRequest(
+        intent_summary="Find a cozy Christmas movie.",
+        required_criteria=["cozy Christmas setting"],
+    ))
+    candidates = [
+        {
+            **_movie(1),
+            "matched_queries": ["warm"],
+        },
+        {
+            **_movie(2),
+            "matched_queries": ["christmas"],
+        },
+        {
+            **_movie(3),
+            "matched_queries": ["warm", "christmas"],
+        },
+    ]
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+
+    eligible = agent._prioritize_complete_required_criteria(
+        candidates,
+        context,
+    )
+
+    assert [candidate["movieId"] for candidate in eligible] == [3]
+    assert eligible[0]["required_criteria_coverage"] == {
+        "matched": {"cozy Christmas setting": "warm + christmas"},
+        "missing": [],
+        "score": 1.0,
+    }
+
+
+def test_viewing_experience_facets_are_not_dropped_from_coverage():
+    context = RecommendationContext(movie_request=MovieRequest(
+        intent_summary="A cozy, lighthearted, low-effort movie.",
+        required_criteria=[
+            "cozy atmosphere",
+            "comforting emotional effect",
+            "low mental effort",
+        ],
+        viewing_experience={
+            "atmosphere": ["cozy"],
+            "tone": ["lighthearted"],
+            "mental_effort": "low",
+        },
+    ))
+    candidates = [
+        {
+            **_movie(1),
+            "matched_queries": ["warm", "heartwarming", "easy viewing"],
+        },
+        {
+            **_movie(2),
+            "matched_queries": [
+                "warm",
+                "heartwarming",
+                "easy viewing",
+                "feel-good",
+            ],
+        },
+    ]
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+
+    eligible = agent._prioritize_complete_required_criteria(
+        candidates,
+        context,
+    )
+
+    assert [candidate["movieId"] for candidate in eligible] == [2]
+    assert eligible[0]["required_criteria_coverage"]["score"] == 1.0
+
+
+def test_partial_coverage_drops_candidates_with_weaker_evidence():
+    context = RecommendationContext(movie_request=MovieRequest(
+        intent_summary="A cozy movie.",
+        required_criteria=["cozy atmosphere", "low mental effort"],
+    ))
+    candidates = [
+        {
+            **_movie(1),
+            "matched_queries": ["warm"],
+        },
+        {
+            **_movie(2),
+            "matched_queries": [],
+        },
+    ]
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+
+    eligible = agent._prioritize_complete_required_criteria(
+        candidates,
+        context,
+    )
+
+    assert [candidate["movieId"] for candidate in eligible] == [1]
+    assert eligible[0]["required_criteria_coverage"]["score"] == 0.5
+
+
+def test_negative_required_language_is_not_treated_as_positive_tag_evidence():
+    assert not RecommendationAgent._query_supports_required_criterion(
+        "saccharine",
+        "genuinely good quality (not formulaic or saccharine)",
     )
 
 
@@ -1767,6 +1948,36 @@ def test_explicit_numeric_and_year_filters_are_applied():
         context,
     )
 
+def test_recommendations_require_a_minimum_rating_count_and_quality_score():
+    context = _context()
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+
+    assert agent._matches_explicit_filters(
+        _movie(1, rating_count=100),
+        context,
+    )
+    assert not agent._matches_explicit_filters(
+        _movie(2, rating_count=9),
+        context,
+    )
+    assert not agent._matches_explicit_filters(
+        {
+            **_movie(3, rating_count=1000),
+            "weighted_rating": 3.49,
+        },
+        context,
+    )
+    assert not agent._matches_explicit_filters(
+        {
+            **_movie(4, rating_count=1000),
+            "weighted_rating": None,
+        },
+        context,
+    )
+
 
 def test_included_and_excluded_genres_are_enforced():
     context = _context(genres_include=["Sci-Fi", "Mystery"])
@@ -2034,22 +2245,31 @@ def test_narrative_requests_use_only_candidates_with_verified_synopses():
 
 def test_required_subjective_criteria_need_matching_review_quotes():
     criterion = "every actor gives an amazing performance"
+    second_criterion = "strong ensemble acting"
     context = RecommendationContext(
         movie_request=MovieRequest(
             intent_summary="Exceptional ensemble acting.",
-            required_criteria=[criterion],
+            required_criteria=[criterion, second_criterion],
             requires_review_evidence=True,
         ),
     )
     candidate = {
         **_movie(10),
         "review_evidence": {
+            "total_review_count": 12,
+            "sampled_review_count": 3,
             "reviews": [
                 {
-                    "excerpt": (
-                        "Every actor gives an amazing performance from "
-                        "start to finish."
-                    ),
+                    "excerpt": "Every actor gives an amazing performance.",
+                    "url": "https://www.themoviedb.org/review/1",
+                },
+                {
+                    "excerpt": "The whole cast delivers outstanding work.",
+                    "url": "https://www.themoviedb.org/review/2",
+                },
+                {
+                    "excerpt": "A terrific performance from every member.",
+                    "url": "https://www.themoviedb.org/review/3",
                 },
             ],
         },
@@ -2062,6 +2282,14 @@ def test_required_subjective_criteria_need_matching_review_quotes():
                     {
                         "criterion": criterion,
                         "quote": "Every actor gives an amazing performance",
+                    },
+                    {
+                        "criterion": criterion,
+                        "quote": "The whole cast delivers outstanding work",
+                    },
+                    {
+                        "criterion": second_criterion,
+                        "quote": "A terrific performance from every member",
                     },
                 ],
             },
@@ -2099,13 +2327,72 @@ def test_required_subjective_criteria_need_matching_review_quotes():
         {10: candidate},
     )
 
+    insufficient_response = _response(json.dumps({
+        "recommendations": [
+            {
+                "movieId": 10,
+                "review_evidence": [
+                    {
+                        "criterion": criterion,
+                        "quote": "Every actor gives an amazing performance",
+                    },
+                ],
+            },
+        ],
+    }))
+    insufficient_agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([insufficient_response]),
+    )
+    insufficient_result = insufficient_agent._generate_final_answer(
+        context,
+        {10: candidate},
+    )
+
     assert "Catalog Movie 10" in valid_result
     assert "Nu am găsit recomandări cu dovezi din review-uri" in invalid_result
+    assert "Nu am găsit recomandări cu dovezi din review-uri" in insufficient_result
     valid_prompt = json.loads(valid_llm.structured_prompts[0])
-    assert "quote a verbatim substring" in valid_prompt["instructions"]
-    assert valid_prompt["validated_catalog_candidates"][0][
+    assert "one review_evidence entry for each criterion" in (
+        valid_prompt["instructions"]
+    )
+    prompt_reviews = valid_prompt["validated_catalog_candidates"][0][
         "review_evidence"
-    ] == candidate["review_evidence"]
+    ]["reviews"]
+    assert len(prompt_reviews) == 2
+    assert prompt_reviews[0]["excerpt"] == (
+        candidate["review_evidence"]["reviews"][0]["excerpt"][:220]
+    )
+
+
+def test_one_available_review_can_support_a_subjective_criterion():
+    criterion = "subtle romance"
+    context = RecommendationContext(movie_request=MovieRequest(
+        intent_summary="A subtle romance.",
+        review_criteria=[criterion],
+        requires_review_evidence=True,
+    ))
+    candidate = {
+        "review_evidence": {
+            "reviews": [
+                {
+                    "excerpt": "A subtle romance with natural chemistry.",
+                    "url": "https://www.themoviedb.org/review/1",
+                },
+            ],
+        },
+    }
+
+    assert RecommendationAgent._has_required_review_evidence(
+        {
+            "review_evidence": [{
+                "criterion": criterion,
+                "quote": "A subtle romance with natural chemistry",
+            }],
+        },
+        candidate,
+        context,
+    )
 
 
 def test_narrative_recommendation_requires_exact_evidence_for_each_criterion():

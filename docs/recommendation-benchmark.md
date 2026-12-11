@@ -36,6 +36,12 @@ Semantic retrieval expands its pool based on the user's watched-history size
 before excluding those titles (capped at 1,000 candidates), so personalization
 does not collapse simply because a profile has already seen the initial results.
 
+All recommendations must pass a minimum MovieLens confidence/quality gate:
+at least 100 ratings and a Bayesian weighted rating of 3.5/5 or higher.
+Explicit minimum-rating filters can make the gate stricter, not weaker. In
+the current 87,585-title catalog this leaves about 6,014 candidates; this is a
+community-rating proxy, not an objective definition of a good movie.
+
 Ranking is request-first: candidates with stronger request evidence rank first.
 Within the same request-relevance rank, Letterboxd taste and Bayesian catalog
 quality are balanced so a weakly rated, low-confidence title cannot outrank a
@@ -50,6 +56,23 @@ selected IDs in a different order. For
 side-character-spotlight requests without verified plot summaries, direct
 scene-stealing tag matches are ranked and rendered directly; weak semantic
 neighbors cannot override that shortlist.
+For other candidates, the ranker records request relevance, Letterboxd taste,
+and catalog quality separately. Request relevance remains the primary tier;
+within that tier, taste and quality are combined with reciprocal-rank fusion:
+`1 / (60 + taste_rank) + 1 / (60 + quality_rank)`. Missing taste evidence adds
+no bonus. This avoids combining incomparable raw score scales, but the
+request-first policy and candidate pool still need evaluation against
+human-judged examples. The final model also receives available plot summaries,
+tags, the user's Letterboxd review examples, and TMDb review excerpts to judge
+fit and ground its explanation; those text sources are evidence for the final
+judge, not independent numeric ranking scores.
+
+Explicit plot-event requirements or exclusions (for example, avoiding
+sexual assault or random killings) require plot evidence; asking only for the
+crime genre does not. When the local catalog has no verified plot summaries
+for matching candidates, the engine may abstain rather than claim those
+constraints are satisfied. This is a conservative guard, not a fix for
+candidate-generation coverage.
 
 The test profiles are synthetic and must not be interpreted as real
 Letterboxd users. To compare runs, preserve each output JSON before running
@@ -66,16 +89,23 @@ $env:TMDB_ACCESS_TOKEN = "<your TMDb API Read Access Token>"
 .\.venv\Scripts\python.exe -m streamlit run src\movieshelf\app.py
 ```
 
-The prototype samples at most three short excerpts per candidate, sends them
-to the local recommendation model as subjective evidence, and caches them only
-in process memory. It does not create a bulk review corpus or persist review
-text. When request analysis marks a central subjective criterion as requiring
-review evidence, a recommendation is retained only if the model quotes text
-that exactly appears in one of that candidate's sampled reviews and associates
-it with the requested criterion. Candidates without supporting review evidence
-are rejected; if none qualify, MovieShelf says it could not find a supported
-recommendation rather than allowing Letterboxd taste or semantic similarity
-to stand in for proof. A small review sample is not representative of all
-viewers. TMDb requires attribution and limits free API access to non-commercial
-use; review its current terms before deploying or expanding collection.
+The prototype samples up to ten short excerpts from the first TMDb review page
+per candidate, sends them to the local recommendation model as subjective
+evidence, and caches them only in process memory. It does not create a bulk
+review corpus or persist review text. The local Ollama context is configured
+for 8,192 tokens. Requests whose required/preferred
+criteria describe subjective qualities such as acting are marked as needing
+review evidence, and those specific qualities are listed separately from
+plot/genre requirements. The final prompt sends at most two short excerpts per
+candidate to fit the local model's context window. A recommendation must cite
+one supplied review excerpt for each subjective criterion; MovieShelf checks
+every quote against the actual review text. These are limited subjective
+opinions, not consensus. Explicit request criteria are also tracked
+separately, and compound criteria such as a cozy Christmas setting require
+evidence for each supported concept rather than a generic mood tag alone.
+Candidates with evidence for all supported required criteria are preferred
+over candidates that only match a subset. TMDb requires attribution and
+limits free API access to non-commercial use; review its current terms before
+deploying or expanding collection. A TMDb 404 for a candidate's review endpoint
+is treated as unavailable review data rather than failing the whole request.
 Without the token, TMDb review evidence remains disabled.

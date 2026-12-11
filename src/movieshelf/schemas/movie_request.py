@@ -97,6 +97,14 @@ class MovieRequest(BaseModel):
         ),
     )
 
+    review_criteria: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The exact required or preferred subjective criteria that "
+            "must be supported by audience review evidence."
+        ),
+    )
+
     required_criteria: list[str] = Field(
         default_factory=list,
         description="Explicit mandatory conditions."

@@ -317,6 +317,11 @@ def main() -> None:
             "to enable it."
         )
     _render_header()
+    st.caption(
+        "Recommendations require at least 100 MovieLens ratings and a "
+        "weighted score of 3.5/5. Letterboxd personalizes among movies "
+        "that pass this quality and confidence floor."
+    )
 
     minimum_year, maximum_year = _catalog_year_range(catalog)
     genre_options = _catalog_genres(catalog)
