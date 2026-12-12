@@ -81,8 +81,10 @@ def test_subjective_required_quality_can_require_review_evidence():
         "performance."
     )
 
-    assert request.requires_review_evidence is True
-    assert request.review_criteria == [
+    assert request.requires_review_evidence is False
+    assert request.review_criteria == []
+    assert request.required_criteria == []
+    assert request.preferred_criteria == [
         "every actor gives an amazing performance",
     ]
     assert "requires_review_evidence" in llm.prompt
@@ -119,7 +121,7 @@ def test_comforting_mood_does_not_require_audience_review_evidence():
     assert request.review_criteria == []
 
 
-def test_subtle_romance_request_can_require_review_evidence():
+def test_subtle_romance_remains_a_soft_preference():
     analyzer = MovieRequestAnalyzer(llm=FakeLLM(_result(
         intent_summary="A subtle romance.",
         preferred_criteria=["subtle romance"],
@@ -130,8 +132,38 @@ def test_subtle_romance_request_can_require_review_evidence():
         "I'm looking for a subtle romance rather than anything gimmicky."
     )
 
-    assert request.requires_review_evidence is True
-    assert request.review_criteria == ["subtle romance"]
+    assert request.requires_review_evidence is False
+    assert request.review_criteria == []
+    assert request.preferred_criteria == ["subtle romance"]
+
+
+def test_subjective_quality_in_required_is_moved_to_preferences():
+    llm = FakeLLM(_result(
+        intent_summary="A film with great cinematography and emotional impact.",
+        required_criteria=[
+            "great cinematography",
+            "emotional impact",
+        ],
+        preferred_criteria=[],
+        requires_review_evidence=True,
+        review_criteria=[
+            "great cinematography",
+            "emotional impact",
+        ],
+    ))
+    analyzer = MovieRequestAnalyzer(llm=llm)
+
+    request = analyzer.analyze(
+        "I want a movie with great cinematography and an emotional story."
+    )
+
+    assert request.required_criteria == []
+    assert request.preferred_criteria == [
+        "great cinematography",
+        "emotional impact",
+    ]
+    assert request.requires_review_evidence is False
+    assert request.review_criteria == []
 
 
 def test_all_genre_mode_requires_explicit_all_language():
@@ -370,6 +402,22 @@ def test_viewing_experience_is_preserved():
     assert request.viewing_experience.mental_effort == "low"
     assert request.viewing_experience.emotional_intensity is None
     assert request.viewing_experience.pacing is None
+
+
+def test_good_movie_quality_does_not_imply_a_lighthearted_tone():
+    analyzer = MovieRequestAnalyzer(llm=FakeLLM({
+        "intent_summary": "A genuinely good Christmas movie.",
+        "viewing_experience": {
+            "tone": ["lighthearted", "feel-good"],
+        },
+    }))
+
+    request = analyzer.analyze(
+        "Cosy Christmas movies that are still actually good. "
+        "Full-on Hallmark movies are too cloying."
+    )
+
+    assert request.viewing_experience.tone == []
 
 
 def test_viewing_experience_does_not_infer_emotional_intensity():

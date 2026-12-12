@@ -91,17 +91,20 @@ class MovieRequest(BaseModel):
     requires_review_evidence: bool = Field(
         default=False,
         description=(
-            "True when a central or required subjective movie quality "
-            "must be supported by user-review evidence, such as acting "
-            "quality, chemistry, humor, or emotional impact."
+            "True only for an explicitly mandatory subjective quality that "
+            "must be supported by user-review evidence. Ordinary quality, "
+            "style, acting, cinematography, visuals, soundtrack, and "
+            "emotional preferences belong in preferred_criteria and remain "
+            "soft preference signals."
         ),
     )
 
     review_criteria: list[str] = Field(
         default_factory=list,
         description=(
-            "The exact required or preferred subjective criteria that "
-            "must be supported by audience review evidence."
+            "Exact explicitly mandatory subjective criteria that must be "
+            "supported by audience review evidence. Do not include preferred "
+            "quality or style criteria."
         ),
     )
 
@@ -112,7 +115,11 @@ class MovieRequest(BaseModel):
 
     preferred_criteria: list[str] = Field(
         default_factory=list,
-        description="Desirable but non-mandatory characteristics."
+        description=(
+            "Desirable but non-mandatory characteristics, including subjective "
+            "quality and style preferences such as acting, cinematography, "
+            "emotional tone, visuals, or soundtrack."
+        ),
     )
 
     avoid_criteria: list[str] = Field(

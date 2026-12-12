@@ -96,15 +96,20 @@ review corpus or persist review text. The local Ollama context is configured
 for 8,192 tokens. Requests whose required/preferred
 criteria describe subjective qualities such as acting are marked as needing
 review evidence, and those specific qualities are listed separately from
-plot/genre requirements. The final prompt sends at most two short excerpts per
-candidate to fit the local model's context window. A recommendation must cite
-one supplied review excerpt for each subjective criterion; MovieShelf checks
-every quote against the actual review text. These are limited subjective
+plot/genre requirements. The final prompt sends one short excerpt per
+subjective criterion, with a fixed budget of sixteen excerpts across all
+candidates; the candidate count is reduced when a request has many review
+criteria. A recommendation must cite one supplied review excerpt for each
+subjective criterion; MovieShelf checks every quote against the actual review
+text. These are limited subjective
 opinions, not consensus. Explicit request criteria are also tracked
 separately, and compound criteria such as a cozy Christmas setting require
 evidence for each supported concept rather than a generic mood tag alone.
-Candidates with evidence for all supported required criteria are preferred
-over candidates that only match a subset. TMDb requires attribution and
+Coverage is checked against actual candidate tags, titles, synopses, and
+reviews, not the search query that retrieved a candidate. Required criteria
+outrank secondary viewing-experience facets; if no candidate covers all
+supported requirements, the shortlist keeps only the best-supported request
+matches. TMDb requires attribution and
 limits free API access to non-commercial use; review its current terms before
 deploying or expanding collection. A TMDb 404 for a candidate's review endpoint
 is treated as unavailable review data rather than failing the whole request.

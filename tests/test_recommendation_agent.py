@@ -1307,11 +1307,11 @@ def test_all_supported_required_criteria_are_covered_before_final_ranking():
     candidates = [
         {
             **_movie(1),
-            "matched_queries": ["warm"],
+            "tags": [{"tag": "warm"}],
         },
         {
             **_movie(2),
-            "matched_queries": ["warm", "Christmas"],
+            "tags": [{"tag": "warm"}, {"tag": "Christmas"}],
         },
     ]
     agent = RecommendationAgent(
@@ -1332,6 +1332,8 @@ def test_all_supported_required_criteria_are_covered_before_final_ranking():
         },
         "missing": [],
         "score": 1.0,
+        "required_score": 1.0,
+        "viewing_experience_score": 0.0,
     }
 
 
@@ -1343,15 +1345,15 @@ def test_compound_required_criteria_need_evidence_for_each_concept():
     candidates = [
         {
             **_movie(1),
-            "matched_queries": ["warm"],
+            "tags": [{"tag": "warm"}],
         },
         {
             **_movie(2),
-            "matched_queries": ["christmas"],
+            "tags": [{"tag": "christmas"}],
         },
         {
             **_movie(3),
-            "matched_queries": ["warm", "christmas"],
+            "tags": [{"tag": "warm"}, {"tag": "christmas"}],
         },
     ]
     agent = RecommendationAgent(
@@ -1369,7 +1371,39 @@ def test_compound_required_criteria_need_evidence_for_each_concept():
         "matched": {"cozy Christmas setting": "warm + christmas"},
         "missing": [],
         "score": 1.0,
+        "required_score": 1.0,
+        "viewing_experience_score": 0.0,
     }
+
+
+def test_required_criteria_outweigh_optional_viewing_experience_matches():
+    context = RecommendationContext(movie_request=MovieRequest(
+        intent_summary="A cozy Christmas movie.",
+        required_criteria=["cozy Christmas setting"],
+        viewing_experience={"tone": ["lighthearted"]},
+    ))
+    candidates = [
+        {
+            **_movie(1),
+            "tags": [{"tag": "heartwarming"}, {"tag": "christmas"}],
+        },
+        {
+            **_movie(2),
+            "tags": [{"tag": "feel-good"}],
+        },
+    ]
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+
+    eligible = agent._prioritize_complete_required_criteria(
+        candidates,
+        context,
+    )
+
+    assert [candidate["movieId"] for candidate in eligible] == [1]
+    assert eligible[0]["required_criteria_coverage"]["required_score"] == 1.0
 
 
 def test_viewing_experience_facets_are_not_dropped_from_coverage():
@@ -1389,15 +1423,19 @@ def test_viewing_experience_facets_are_not_dropped_from_coverage():
     candidates = [
         {
             **_movie(1),
-            "matched_queries": ["warm", "heartwarming", "easy viewing"],
+            "tags": [
+                {"tag": "warm"},
+                {"tag": "heartwarming"},
+                {"tag": "easy viewing"},
+            ],
         },
         {
             **_movie(2),
-            "matched_queries": [
-                "warm",
-                "heartwarming",
-                "easy viewing",
-                "feel-good",
+            "tags": [
+                {"tag": "warm"},
+                {"tag": "heartwarming"},
+                {"tag": "easy viewing"},
+                {"tag": "feel-good"},
             ],
         },
     ]
@@ -1423,11 +1461,11 @@ def test_partial_coverage_drops_candidates_with_weaker_evidence():
     candidates = [
         {
             **_movie(1),
-            "matched_queries": ["warm"],
+            "tags": [{"tag": "warm"}],
         },
         {
             **_movie(2),
-            "matched_queries": [],
+            "tags": [],
         },
     ]
     agent = RecommendationAgent(
@@ -1442,6 +1480,30 @@ def test_partial_coverage_drops_candidates_with_weaker_evidence():
 
     assert [candidate["movieId"] for candidate in eligible] == [1]
     assert eligible[0]["required_criteria_coverage"]["score"] == 0.5
+
+
+def test_search_query_is_not_itself_evidence_for_required_criteria():
+    context = RecommendationContext(movie_request=MovieRequest(
+        intent_summary="A cozy movie.",
+        required_criteria=["cozy atmosphere"],
+    ))
+    candidate = {
+        **_movie(1),
+        "matched_queries": ["warm"],
+        "tags": [],
+    }
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+    )
+
+    eligible = agent._prioritize_complete_required_criteria(
+        [candidate],
+        context,
+    )
+
+    assert eligible[0]["required_criteria_coverage"]["matched"] == {}
+    assert eligible[0]["required_criteria_coverage"]["score"] == 0.0
 
 
 def test_negative_required_language_is_not_treated_as_positive_tag_evidence():
@@ -2395,6 +2457,78 @@ def test_one_available_review_can_support_a_subjective_criterion():
     )
 
 
+def test_review_prompt_selects_window_matching_subjective_criterion():
+    excerpt = (
+        "A film full of action, atmosphere, and memorable scenery. " * 5
+        + "Its subtle romance grows through quiet, genuine exchanges."
+    )
+    candidate = {
+        "review_evidence": {
+            "reviews": [{
+                "excerpt": excerpt,
+                "url": "https://www.themoviedb.org/review/1",
+            }],
+        },
+    }
+
+    record = RecommendationAgent._final_candidate_prompt_record(
+        candidate,
+        max_review_excerpts=1,
+        review_criteria=["subtle romance"],
+    )
+    prompt_excerpt = record["review_evidence"]["reviews"][0]["excerpt"]
+
+    assert len(prompt_excerpt) <= (
+        RecommendationAgent.MAX_FINAL_REVIEW_CHARACTERS
+    )
+    assert "subtle romance" in prompt_excerpt
+
+
+def test_review_prompt_budget_scales_to_number_of_criteria():
+    criteria = [
+        "subtle romance",
+        "non-gimmicky storytelling",
+        "nuanced character dynamics",
+    ]
+    context = RecommendationContext(movie_request=MovieRequest(
+        intent_summary="A subtle, non-gimmicky romance.",
+        required_criteria=criteria,
+        review_criteria=criteria,
+        requires_review_evidence=True,
+    ))
+    candidates = {}
+    for movie_id in range(1, 9):
+        candidate = _movie(movie_id)
+        candidate["review_evidence"] = {
+            "reviews": [
+                {
+                    "excerpt": f"Review {index} for movie {movie_id}.",
+                    "url": (
+                        f"https://www.themoviedb.org/review/"
+                        f"{movie_id}-{index}"
+                    ),
+                }
+                for index in range(3)
+            ],
+        }
+        candidates[movie_id] = candidate
+    llm = FakeLLM([_response('{"recommendations": []}')])
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=llm,
+    )
+
+    agent._generate_final_answer(context, candidates)
+
+    payload = json.loads(llm.structured_prompts[0])
+    prompt_candidates = payload["validated_catalog_candidates"]
+    assert len(prompt_candidates) == 5
+    assert all(
+        len(candidate["review_evidence"]["reviews"]) == 3
+        for candidate in prompt_candidates
+    )
+
+
 def test_narrative_recommendation_requires_exact_evidence_for_each_criterion():
     context = RecommendationContext(movie_request=MovieRequest(
         intent_summary="A protagonist meets an imaginary guide.",
@@ -2671,6 +2805,62 @@ def test_general_request_without_synopsis_shows_catalog_evidence():
     assert "preferințelor Letterboxd: warm, comforting" in result
     assert "Sinopsisul verificat nu este disponibil" in result
     assert "Nu este disponibil un sinopsis narativ licențiat" not in result
+
+
+def test_sourced_render_includes_letterboxd_and_tmdb_evidence_separately():
+    agent = RecommendationAgent(
+        catalog_tool=FakeCatalogTool(),
+        llm=FakeLLM([]),
+        synopsis_tool=FakeSynopsisTool({
+            10: {
+                "narrative_source": {
+                    "title": "Wikipedia test",
+                    "revision_url": "https://example.test/revision",
+                    "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+                },
+                "plot_summary": "A quiet family returns home during winter.",
+            },
+        }),
+    )
+    movie = {
+        **_movie(10, title="Cozy Film (2020)", genres="Comedy|Drama"),
+        "narrative_source": {
+            "title": "Wikipedia test",
+            "revision_url": "https://example.test/revision",
+            "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+        },
+        "plot_summary": "A quiet family returns home during winter.",
+        "taste_tag_matches": ["warm", "comforting"],
+        "taste_genre_match": {
+            "matched_genres": [
+                {"genre": "Drama", "average_rating": 4.2},
+            ],
+        },
+    }
+    recommendation = {
+        "description": "The story offers a warm and gentle family return.",
+        "review_evidence": [
+            {
+                "criterion": "warm and comforting",
+                "quote": "A genuinely warm and comforting family comedy.",
+            },
+        ],
+    }
+
+    result = agent._render_sourced_recommendations(
+        [(movie, recommendation)],
+        RecommendationContext(
+            movie_request=MovieRequest(
+                intent_summary="A cozy, comforting movie.",
+            ),
+        ),
+    )
+
+    assert "Taguri asociate preferințelor Letterboxd: warm, comforting" in result
+    assert "Preferințe Letterboxd: genuri legate" in result
+    assert "Evidență publică TMDb pentru „warm and comforting”" in result
+    assert "A genuinely warm and comforting family comedy." in result
+    assert "Wikipedia test" in result
 
 
 def test_sourced_descriptions_are_limited_to_two_sentences():

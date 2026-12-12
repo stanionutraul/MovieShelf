@@ -14,7 +14,9 @@ class MovieRequestAnalyzer:
         r"emotionally powerful|scary|frightening|suspenseful|"
         r"well[- ]written|engaging|compelling|subtle|understated|"
         r"nuanced|gimmicky|cinematograph\w*|"
-        r"visuals?|soundtrack|film score)\b",
+        r"visuals?|soundtrack|film score|amazing|great|excellent|"
+        r"outstanding|exceptional|beautiful|stunning|emotional|"
+        r"cinematic|gorgeous)\b",
         re.IGNORECASE,
     )
 
@@ -49,6 +51,10 @@ Populate narrative_mechanisms when relevant.
 - required_criteria: explicit mandatory conditions.
 - preferred_criteria: positive qualities the user likes or prefers. Traits
   listed under "what I liked about X" are preferences, not requirements.
+- Subjective quality and style preferences such as amazing acting, great
+  cinematography, emotional impact, humor, visuals, or soundtrack must be
+  preferred_criteria, never required_criteria. They are soft ranking signals
+  and must not require unavailable audience-review evidence.
 - avoid_criteria: negative qualities the user explicitly disliked or wants
   to avoid. These are soft preferences, not hard content-safety guarantees.
 - non_constraints: qualities or themes the user explicitly says are not
@@ -621,6 +627,12 @@ CONTENT AVOIDANCES:
         quality: str,
         user_request: str,
     ) -> bool:
+        if quality.casefold() in {"feel-good", "lighthearted", "uplifting"}:
+            return bool(re.search(
+                r"\b(?:feel[- ]good|lighthearted|uplifting|upbeat)\b",
+                user_request,
+                re.IGNORECASE,
+            ))
         return cls._criterion_is_supported(
             quality,
             user_request,
@@ -798,20 +810,8 @@ CONTENT AVOIDANCES:
         )
 
         movie_request = MovieRequest.model_validate(result)
-        subjective_criteria = [
-            criterion
-            for criterion in (
-                *movie_request.required_criteria,
-                *movie_request.preferred_criteria,
-            )
-            if self.REVIEW_QUALITY_PATTERN.search(criterion)
-        ]
-        movie_request.review_criteria = list(dict.fromkeys(
-            subjective_criteria
-        ))
-        movie_request.requires_review_evidence = bool(
-            movie_request.review_criteria
-        )
+        movie_request.review_criteria = []
+        movie_request.requires_review_evidence = False
 
         quoted_examples = self._quoted_examples_with_sentiment(user_request)
         examples_by_title = {
@@ -844,6 +844,9 @@ CONTENT AVOIDANCES:
         retained_required_criteria = []
         preferences_from_required = []
         for criterion in movie_request.required_criteria:
+            if self.REVIEW_QUALITY_PATTERN.search(criterion):
+                preferences_from_required.append(criterion)
+                continue
             if (
                 not self._criterion_is_supported(criterion, user_request)
                 or self._criterion_is_optional(criterion, user_request)

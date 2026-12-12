@@ -86,12 +86,12 @@ class RecommendationAgent:
     MAX_TAGS_PER_CANDIDATE = 5
     MAX_PLOT_PROMPT_CHARACTERS = 1200
     MAX_FINAL_PLOT_PROMPT_CHARACTERS = 600
-    MAX_FINAL_REVIEW_EXCERPTS = 2
     MAX_FINAL_REVIEW_CHARACTERS = 220
     MAX_PROMPT_CANDIDATES = 8
     MAX_TASTE_REVIEWS_IN_PROMPT = 3
     MAX_TASTE_REVIEW_CHARACTERS = 300
     MAX_FINAL_CANDIDATES = 8
+    MAX_TOTAL_FINAL_REVIEW_EXCERPTS = 16
     MINIMUM_RECOMMENDATION_RATING_COUNT = 100
     MINIMUM_RECOMMENDATION_WEIGHTED_RATING = 3.5
     REQUEST_RANK_OFFSET = 60
@@ -1583,6 +1583,7 @@ information to verify a narrative requirement.
         request_candidates = self._prioritize_complete_required_criteria(
             request_candidates,
             context,
+            allow_matched_queries=True,
         )
         request_genres = {
             genre.casefold()
@@ -1692,6 +1693,7 @@ information to verify a narrative requirement.
         cls,
         candidates: list[dict],
         context: RecommendationContext,
+        allow_matched_queries: bool = False,
     ) -> list[dict]:
         request = context.movie_request
         if (
@@ -1779,7 +1781,18 @@ information to verify a narrative requirement.
         if not criterion_groups:
             return candidates
 
-        complete_candidates = []
+        required_criteria = set(request.required_criteria)
+        required_group_count = sum(
+            len(groups)
+            for criterion, groups in criterion_groups.items()
+            if criterion in required_criteria
+        )
+        viewing_group_count = sum(
+            len(groups)
+            for criterion, groups in criterion_groups.items()
+            if criterion not in required_criteria
+        )
+        coverage_scores = {}
         for candidate in candidates:
             matched_queries = candidate.get("matched_queries", [])
             if not isinstance(matched_queries, list):
@@ -1798,7 +1811,7 @@ information to verify a narrative requirement.
                 *(
                     query
                     for query in matched_queries
-                    if isinstance(query, str)
+                    if allow_matched_queries and isinstance(query, str)
                 ),
                 *(
                     tag.get("tag", "")
@@ -1821,10 +1834,9 @@ information to verify a narrative requirement.
             )
             matched = {}
             matched_group_count = 0
-            total_group_count = sum(
-                len(groups)
-                for groups in criterion_groups.values()
-            )
+            matched_required_group_count = 0
+            matched_viewing_group_count = 0
+            total_group_count = required_group_count + viewing_group_count
             missing = []
             for criterion, groups in criterion_groups.items():
                 group_matches = []
@@ -1846,6 +1858,10 @@ information to verify a narrative requirement.
                     if match is not None:
                         group_matches.append(match)
                 matched_group_count += len(group_matches)
+                if criterion in required_criteria:
+                    matched_required_group_count += len(group_matches)
+                else:
+                    matched_viewing_group_count += len(group_matches)
                 if len(group_matches) == len(groups):
                     matched[criterion] = " + ".join(group_matches)
                 else:
@@ -1857,26 +1873,42 @@ information to verify a narrative requirement.
                     matched_group_count / total_group_count,
                     3,
                 ),
+                "required_score": round(
+                    matched_required_group_count / required_group_count,
+                    3,
+                ) if required_group_count else 1.0,
+                "viewing_experience_score": round(
+                    matched_viewing_group_count / viewing_group_count,
+                    3,
+                ) if viewing_group_count else 0.0,
             }
-            if matched_group_count == total_group_count:
-                complete_candidates.append(candidate)
+            coverage_scores[id(candidate)] = candidate[
+                "required_criteria_coverage"
+            ]
 
-        if complete_candidates:
-            return complete_candidates
-        best_coverage = max(
-            candidate["required_criteria_coverage"]["score"]
+        best_required_coverage = max(
+            coverage_scores[id(candidate)]["required_score"]
             for candidate in candidates
         )
-        return (
-            [
-                candidate
-                for candidate in candidates
-                if candidate["required_criteria_coverage"]["score"]
-                == best_coverage
-            ]
-            if best_coverage > 0
-            else candidates
+        best_required_candidates = [
+            candidate
+            for candidate in candidates
+            if coverage_scores[id(candidate)]["required_score"]
+            == best_required_coverage
+        ]
+        best_viewing_coverage = max(
+            coverage_scores[id(candidate)]["viewing_experience_score"]
+            for candidate in best_required_candidates
         )
+        if best_viewing_coverage > 0:
+            return [
+                candidate
+                for candidate in best_required_candidates
+                if coverage_scores[id(candidate)][
+                    "viewing_experience_score"
+                ] == best_viewing_coverage
+            ]
+        return best_required_candidates
 
     @staticmethod
     def _normalize_query_words(value: str) -> str:
@@ -2924,9 +2956,35 @@ information to verify a narrative requirement.
             list(candidates.values()),
             context,
         )
+        review_criteria = []
+        if requires_cited_review_evidence:
+            request = context.movie_request
+            review_criteria = (
+                request.review_criteria
+                or request.required_criteria
+                or [request.intent_summary]
+                if request is not None
+                else []
+            )
+        review_criteria_count = max(1, len(review_criteria))
+        review_excerpt_limit = (
+            review_criteria_count
+            if requires_cited_review_evidence
+            else 1
+        )
+        prompt_candidate_limit = self.MAX_FINAL_CANDIDATES
+        if requires_cited_review_evidence:
+            prompt_candidate_limit = min(
+                prompt_candidate_limit,
+                max(
+                    1,
+                    self.MAX_TOTAL_FINAL_REVIEW_EXCERPTS
+                    // review_excerpt_limit,
+                ),
+            )
         prompt_candidates = self._rank_prompt_candidates(
             eligible_candidates
-        )[:self.MAX_FINAL_CANDIDATES]
+        )[:prompt_candidate_limit]
         if self.collect_diagnostics:
             self.last_run_diagnostics["final_evaluated_movie_ids"] = [
                 movie_id
@@ -2944,11 +3002,8 @@ information to verify a narrative requirement.
                 "validated_catalog_candidates": [
                     self._final_candidate_prompt_record(
                         candidate,
-                        max_review_excerpts=(
-                            self.MAX_FINAL_REVIEW_EXCERPTS
-                            if requires_cited_review_evidence
-                            else 1
-                        ),
+                        max_review_excerpts=review_excerpt_limit,
+                        review_criteria=review_criteria,
                     )
                     for candidate in prompt_candidates
                 ],
@@ -3294,6 +3349,7 @@ information to verify a narrative requirement.
         cls,
         candidate: dict,
         max_review_excerpts: int = 2,
+        review_criteria: list[str] | None = None,
     ) -> dict:
         """Send only the evidence needed to select and describe a movie."""
 
@@ -3321,29 +3377,110 @@ information to verify a narrative requirement.
         review_evidence = candidate.get("review_evidence")
         if isinstance(review_evidence, dict):
             all_reviews = review_evidence.get("reviews", [])
-            prompt_reviews = []
-            if isinstance(all_reviews, list):
-                for review in all_reviews:
-                    if not isinstance(review, dict):
-                        continue
-                    excerpt = review.get("excerpt")
-                    url = review.get("url")
-                    if (
-                        not isinstance(excerpt, str)
-                        or not excerpt.strip()
-                        or not isinstance(url, str)
-                        or not url.strip()
-                    ):
-                        continue
-                    prompt_review = {
-                        "excerpt": excerpt[:cls.MAX_FINAL_REVIEW_CHARACTERS],
-                        "url": url,
-                    }
-                    if isinstance(review.get("rating"), (int, float)):
-                        prompt_review["rating"] = review["rating"]
-                    prompt_reviews.append(prompt_review)
-                    if len(prompt_reviews) >= max_review_excerpts:
+            valid_reviews = [
+                review
+                for review in all_reviews
+                if (
+                    isinstance(review, dict)
+                    and isinstance(review.get("excerpt"), str)
+                    and review["excerpt"].strip()
+                    and isinstance(review.get("url"), str)
+                    and review["url"].strip()
+                )
+            ] if isinstance(all_reviews, list) else []
+            criteria = review_criteria or []
+            selected_reviews = []
+            if criteria and valid_reviews:
+                for criterion in criteria:
+                    unselected_reviews = [
+                        review
+                        for review in valid_reviews
+                        if review["url"] not in {
+                            selected["url"]
+                            for selected in selected_reviews
+                        }
+                    ]
+                    scored_reviews = [
+                        (
+                            cls._review_evidence_score(
+                                review["excerpt"],
+                                criterion,
+                            ),
+                            review,
+                        )
+                        for review in unselected_reviews
+                    ]
+                    relevant_reviews = [
+                        item
+                        for item in scored_reviews
+                        if item[0] > 0
+                    ]
+                    if relevant_reviews:
+                        selected_reviews.append(max(
+                            relevant_reviews,
+                            key=lambda item: item[0],
+                        )[1])
+                    elif not selected_reviews:
+                        selected_reviews.append(max(
+                            scored_reviews or [
+                                (
+                                    0,
+                                    review,
+                                )
+                                for review in valid_reviews
+                            ],
+                            key=lambda item: item[0],
+                        )[1])
+                    if len(selected_reviews) >= max_review_excerpts:
                         break
+            if len(selected_reviews) < max_review_excerpts:
+                remaining_reviews = [
+                    review
+                    for review in valid_reviews
+                    if review["url"] not in {
+                        selected["url"]
+                        for selected in selected_reviews
+                    }
+                ]
+                remaining_reviews.sort(
+                    key=lambda review: max(
+                        (
+                            cls._review_evidence_score(
+                                review["excerpt"],
+                                criterion,
+                            )
+                            for criterion in criteria
+                        ),
+                        default=0,
+                    ),
+                    reverse=True,
+                )
+                selected_reviews.extend(
+                    remaining_reviews[
+                        :max_review_excerpts - len(selected_reviews)
+                    ]
+                )
+            prompt_reviews = []
+            for review in selected_reviews:
+                excerpt = review["excerpt"]
+                criterion = max(
+                    criteria,
+                    key=lambda item: cls._review_evidence_score(
+                        excerpt,
+                        item,
+                    ),
+                    default="",
+                )
+                prompt_review = {
+                    "excerpt": cls._review_excerpt_window(
+                        excerpt,
+                        criterion,
+                    ),
+                    "url": review["url"],
+                }
+                if isinstance(review.get("rating"), (int, float)):
+                    prompt_review["rating"] = review["rating"]
+                prompt_reviews.append(prompt_review)
             if prompt_reviews:
                 compact["review_evidence"] = {
                     "source": review_evidence.get("source"),
@@ -3369,6 +3506,66 @@ information to verify a narrative requirement.
             ]
         return compact
 
+    @classmethod
+    def _review_evidence_score(
+        cls,
+        excerpt: str,
+        criterion: str,
+    ) -> int:
+        ignored_terms = {
+            "about", "after", "also", "and", "are", "for", "from",
+            "gives", "into", "its", "more", "much", "over", "single",
+            "that", "the", "their", "this", "very", "with",
+        }
+
+        def canonicalize(word: str) -> str:
+            for stem in (
+                "act",
+                "perform",
+                "romanc",
+                "subtl",
+                "gimmick",
+                "nuanc",
+                "character",
+                "dynam",
+            ):
+                if word.startswith(stem):
+                    return stem
+            return word
+
+        criterion_terms = {
+            canonicalize(word)
+            for word in re.findall(r"[a-z0-9]+", criterion.casefold())
+            if len(word) > 3 and word not in ignored_terms
+        }
+        excerpt_terms = {
+            canonicalize(word)
+            for word in re.findall(r"[a-z0-9]+", excerpt.casefold())
+        }
+        return len(criterion_terms.intersection(excerpt_terms))
+
+    @classmethod
+    def _review_excerpt_window(
+        cls,
+        excerpt: str,
+        criterion: str,
+    ) -> str:
+        max_characters = cls.MAX_FINAL_REVIEW_CHARACTERS
+        if len(excerpt) <= max_characters:
+            return excerpt
+
+        final_start = len(excerpt) - max_characters
+        starts = set(range(0, final_start + 1, 25))
+        starts.add(final_start)
+        best_start = max(
+            starts,
+            key=lambda start: cls._review_evidence_score(
+                excerpt[start:start + max_characters],
+                criterion,
+            ),
+        )
+        return excerpt[best_start:best_start + max_characters].strip()
+
     @staticmethod
     def _limit_to_two_sentences(text: Any) -> str:
         if not isinstance(text, str):
@@ -3391,6 +3588,85 @@ information to verify a narrative requirement.
                 normalized += "…"
 
         return normalized
+
+
+    @staticmethod
+    def _letterboxd_evidence_lines(movie: dict) -> list[str]:
+        """Render soft Letterboxd evidence without presenting it as plot fact."""
+        lines = []
+
+        taste_tags = movie.get("taste_tag_matches")
+        if isinstance(taste_tags, list):
+            names = [
+                str(tag).strip()
+                for tag in taste_tags
+                if isinstance(tag, str) and tag.strip()
+            ]
+            if names:
+                lines.append(
+                    "- Taguri asociate preferințelor Letterboxd: "
+                    + ", ".join(names[:5])
+                    + "."
+                )
+
+        genre_match = movie.get("taste_genre_match")
+        if isinstance(genre_match, dict):
+            matched_genres = genre_match.get("matched_genres")
+            if isinstance(matched_genres, list):
+                names = [
+                    str(item["genre"]).strip()
+                    for item in matched_genres
+                    if (
+                        isinstance(item, dict)
+                        and isinstance(item.get("genre"), str)
+                        and item["genre"].strip()
+                    )
+                ]
+                if names:
+                    lines.append(
+                        "- Preferințe Letterboxd: genuri legate de "
+                        "evaluările utilizatorului: "
+                        + ", ".join(names[:5])
+                        + "."
+                    )
+
+        return lines
+
+    @classmethod
+    def _tmdb_review_evidence_lines(
+        cls,
+        recommendation: dict,
+    ) -> list[str]:
+        """Render validated public TMDb review excerpts with source links."""
+        evidence = recommendation.get("review_evidence")
+        if not isinstance(evidence, list):
+            return []
+
+        lines = []
+        seen = set()
+        for item in evidence:
+            if not isinstance(item, dict):
+                continue
+            criterion = item.get("criterion")
+            quote = item.get("quote")
+            if not isinstance(criterion, str) or not isinstance(quote, str):
+                continue
+            normalized_quote = re.sub(r"\s+", " ", quote.strip())
+            if not normalized_quote:
+                continue
+            key = cls._normalize_evidence_text(normalized_quote)
+            if key in seen:
+                continue
+            seen.add(key)
+            rendered_quote = cls._limit_to_two_sentences(normalized_quote)
+            if not rendered_quote:
+                continue
+            lines.append(
+                "- Evidență publică TMDb pentru "
+                f"„{criterion.strip()}”: „{rendered_quote}”."
+            )
+
+        return lines
 
 
     def _render_sourced_recommendations(
@@ -3461,18 +3737,12 @@ information to verify a narrative requirement.
                         + "."
                     )
 
-                taste_tags = movie.get("taste_tag_matches", [])
-                if isinstance(taste_tags, list) and taste_tags:
-                    details.append(
-                        "- Taguri asociate preferințelor Letterboxd: "
-                        + ", ".join(
-                            str(tag)
-                            for tag in taste_tags[
-                                :self.MAX_TAGS_PER_CANDIDATE
-                            ]
-                        )
-                        + "."
-                    )
+                details.extend(
+                    self._letterboxd_evidence_lines(movie)
+                )
+                details.extend(
+                    self._tmdb_review_evidence_lines(recommendation)
+                )
                 rendered.append("\n".join(details))
                 continue
 
@@ -3495,12 +3765,19 @@ information to verify a narrative requirement.
             ):
                 continue
 
-            rendered.append(
-                f"**{movie['title']}** — {description}\n"
+            details = [f"**{movie['title']}** — {description}"]
+            details.extend(
+                self._letterboxd_evidence_lines(movie)
+            )
+            details.extend(
+                self._tmdb_review_evidence_lines(recommendation)
+            )
+            details.append(
                 f"*Sursă: [Wikipedia: {source_title}]({revision_url}); "
                 f"text adaptat sub "
                 f"[CC BY-SA 4.0]({license_url}).*"
             )
+            rendered.append("\n".join(details))
 
         if not rendered:
             return (
